@@ -152,6 +152,32 @@ function SkuSearchInput({ rest, value, onChange, onSelect, placeholder }) {
   );
 }
 
+// A scanner-first input: big target, auto-focused, and fires onScan the
+// moment Enter arrives — which is exactly what a barcode scanner sends
+// after each read. The field clears itself (parent resets `value`) so the
+// next scan can land immediately with no click needed.
+function ScanField({ value, onChange, onScan, placeholder, refocusKey }) {
+  const ref = useRef(null);
+  useEffect(() => { ref.current?.focus(); }, [refocusKey]);
+  return (
+    <input
+      ref={ref}
+      inputMode="text"
+      className="w-full border-2 border-blue-300 rounded-lg px-4 py-3 text-lg font-mono tracking-wide focus:outline-none focus:ring-4 focus:ring-blue-100 focus:border-blue-600"
+      value={value}
+      placeholder={placeholder || "Scan here"}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const v = value.trim();
+          if (v) onScan(v);
+        }
+      }}
+    />
+  );
+}
+
 function Dashboard({ rest, rpc, isPrivileged }) {
   const [query, setQuery] = useState("");
   const [sku, setSku] = useState(null);
@@ -514,9 +540,271 @@ async function planPutaway(rest, lines) {
   });
 }
 
+function planPickAllocations(rpc, lines) {
+  return Promise.all(lines.map(async (line) => {
+    const locs = (await rpc("get_pick_locations", { p_sku: line.sku_code, p_qty: line.qty_requested })) || [];
+    let remaining = line.qty_requested;
+    const allocations = [];
+    for (const l of locs) {
+      if (remaining <= 0) break;
+      const take = Math.min(l.available_qty, remaining);
+      if (take > 0) { allocations.push({ location_code: l.location_code, qty: take }); remaining -= take; }
+    }
+    return { ...line, allocations, shortage: remaining };
+  }));
+}
+
+function Replenishment({ rest, rpc }) {
+  const [tab, setTab] = useState("new");
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  const [stores, setStores] = useState([]);
+
+  const [orderStoreId, setOrderStoreId] = useState("");
+  const [orderLines, setOrderLines] = useState([{ sku_code: "", qty: "" }]);
+
+  const [orders, setOrders] = useState([]);
+  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [plan, setPlan] = useState([]);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [pickMeta, setPickMeta] = useState({ party_name: "" });
+
+  // Verify scan — scan mode: repeated scans of the same SKU tally a count,
+  // matching how your floor staff actually work.
+  const [verifyExpected, setVerifyExpected] = useState({ sku_code_requested: "", qty_requested: "" });
+  const [verifyScanValue, setVerifyScanValue] = useState("");
+  const [verifyScanned, setVerifyScanned] = useState({ sku_code: "", qty: 0 });
+  const [verifyRefocusTick, setVerifyRefocusTick] = useState(0);
+
+  useEffect(() => {
+    rest("stores?select=id,name&order=name").then(setStores).catch((e) => setError(e.message));
+  }, [rest]);
+
+  const loadOpenOrders = useCallback(async () => {
+    try {
+      const rows = await rest("replenishment_requests?select=id,order_id,sku_code,qty_requested,status,store_id,stores(name)&status=eq.open&order=order_id.desc.nullslast&limit=1000");
+      const groups = new Map();
+      (rows || []).forEach((r) => {
+        const key = r.order_id ?? `solo-${r.id}`;
+        if (!groups.has(key)) groups.set(key, { orderId: r.order_id, storeName: r.stores?.name, lines: [] });
+        groups.get(key).lines.push({ request_id: r.id, sku_code: r.sku_code, qty_requested: r.qty_requested });
+      });
+      setOrders([...groups.entries()].map(([key, v]) => ({ key, ...v })));
+    } catch (err) { setError(err.message); }
+  }, [rest]);
+
+  useEffect(() => { if (tab === "pick") loadOpenOrders(); }, [tab, loadOpenOrders]);
+
+  const updateLine = (i, patch) => setOrderLines((ls) => ls.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
+  const addLine = () => setOrderLines((ls) => [...ls, { sku_code: "", qty: "" }]);
+  const removeLine = (i) => setOrderLines((ls) => ls.filter((_, idx) => idx !== i));
+
+  const submitOrder = async (e) => {
+    e.preventDefault();
+    const validLines = orderLines.filter((l) => l.sku_code && Number(l.qty) > 0);
+    if (!orderStoreId || validLines.length === 0) { setError("Pick a store and at least one SKU + quantity line."); return; }
+    setError(""); setSuccess("");
+    try {
+      const orderRows = await rest("replenishment_orders", { method: "POST", body: JSON.stringify({ store_id: Number(orderStoreId) }), prefer: "return=representation" });
+      const orderId = orderRows[0].id;
+      const records = validLines.map((l) => ({ sku_code: l.sku_code, store_id: Number(orderStoreId), qty_requested: Number(l.qty), order_id: orderId }));
+      await rest("replenishment_requests", { method: "POST", body: JSON.stringify(records), prefer: "return=minimal" });
+      setSuccess(`Order created with ${validLines.length} line(s).`);
+      setOrderLines([{ sku_code: "", qty: "" }]); setOrderStoreId("");
+    } catch (err) { setError(err.message); }
+  };
+
+  const selectOrder = async (order) => {
+    setSelectedOrder(order);
+    setPlan([]);
+    setError("");
+    setPlanLoading(true);
+    try {
+      const result = await planPickAllocations(rpc, order.lines);
+      setPlan(result);
+    } catch (err) { setError(err.message); } finally { setPlanLoading(false); }
+  };
+
+  const confirmPick = async () => {
+    if (!selectedOrder || plan.length === 0) return;
+    setError(""); setSuccess("");
+    try {
+      const txns = [];
+      plan.forEach((line) => {
+        line.allocations.forEach((a) => {
+          txns.push({ request_id: line.request_id, sku_code: line.sku_code, source_location: a.location_code, qty_picked: a.qty, qty_packed: a.qty, party_name: pickMeta.party_name });
+        });
+      });
+      if (txns.length === 0) { setError("Nothing allocated — no stock available for any line."); return; }
+      await rest("replenishment_transactions", { method: "POST", body: JSON.stringify(txns), prefer: "return=minimal" });
+      const fullyCovered = plan.filter((l) => l.shortage === 0).map((l) => l.request_id);
+      if (fullyCovered.length > 0) {
+        await rest(`replenishment_requests?id=in.(${fullyCovered.join(",")})`, { method: "PATCH", body: JSON.stringify({ status: "issued" }) });
+      }
+      const shortLines = plan.filter((l) => l.shortage > 0);
+      setSuccess(shortLines.length === 0
+        ? `Order picked and dispatched — ${txns.length} pick(s) logged, stock updated.`
+        : `Picked what was available (${txns.length} pick(s) logged). ${shortLines.length} line(s) still short — those stay open.`);
+      setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" });
+      loadOpenOrders();
+    } catch (err) { setError(err.message); }
+  };
+
+  // Scan mode for verification: scanning the same SKU repeatedly just
+  // increments the counted quantity, matching how a physical count works.
+  const handleVerifyScan = (code) => {
+    setVerifyScanned((prev) => (prev.sku_code === code ? { ...prev, qty: prev.qty + 1 } : { sku_code: code, qty: 1 }));
+    setVerifyScanValue("");
+    setVerifyRefocusTick((t) => t + 1);
+  };
+
+  const resetVerifyScan = () => { setVerifyScanned({ sku_code: "", qty: 0 }); setVerifyScanValue(""); setVerifyRefocusTick((t) => t + 1); };
+
+  const submitVerify = async () => {
+    if (!verifyExpected.sku_code_requested) { setError("Enter the SKU that was on the pick list."); return; }
+    if (!verifyScanned.sku_code) { setError("Scan at least one unit first."); return; }
+    setError(""); setSuccess("");
+    try {
+      await rest("replenishment_list_items", {
+        method: "POST",
+        body: JSON.stringify({
+          sku_code_requested: verifyExpected.sku_code_requested,
+          qty_requested: Number(verifyExpected.qty_requested || 0),
+          sku_code_scanned: verifyScanned.sku_code,
+          qty_scanned: verifyScanned.qty,
+        }),
+      });
+      const diff = verifyScanned.qty - Number(verifyExpected.qty_requested || 0);
+      setSuccess(diff === 0 ? "Match confirmed, no variance." : `Logged with a variance of ${diff}.`);
+      setVerifyExpected({ sku_code_requested: "", qty_requested: "" });
+      resetVerifyScan();
+    } catch (err) { setError(err.message); }
+  };
+
+  const tabBtn = (id, label) => (
+    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>
+      {label}
+    </button>
+  );
+
+  return (
+    <div>
+      <div className="flex gap-1 mb-4">
+        {tabBtn("new", "New order")}
+        {tabBtn("bulk", "Bulk request")}
+        {tabBtn("pick", "Pick list")}
+        {tabBtn("verify", "Verify scan")}
+      </div>
+
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {tab === "bulk" && <BulkReplenishRequest rest={rest} stores={stores} onDone={loadOpenOrders} />}
+
+      {tab === "new" && (
+        <form onSubmit={submitOrder} className={`${card} max-w-xl`}>
+          <p className="text-xs text-slate-500 mb-3">Build one order with as many SKU lines as needed — like placing a customer's order — instead of creating requests one at a time.</p>
+          <Field label="Destination store">
+            <select className={inputCls} value={orderStoreId} onChange={(e) => setOrderStoreId(e.target.value)}>
+              <option value="">Select a store</option>
+              {stores.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </Field>
+          <div className="space-y-2 mb-3">
+            {orderLines.map((line, i) => (
+              <div key={i} className="flex gap-2 items-start">
+                <div className="flex-1"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
+                <input className={`${inputCls} w-24`} type="number" min="1" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
+                <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2">&times;</button>
+              </div>
+            ))}
+          </div>
+          <button type="button" onClick={addLine} className={`${btnSecondary} mb-4`}>+ Add another SKU</button>
+          <div><button type="submit" className={btnPrimary}>Create order</button></div>
+        </form>
+      )}
+
+      {tab === "pick" && (
+        <div className="grid grid-cols-2 gap-5">
+          <div className={card}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-slate-900">Open orders</h3>
+              <button onClick={loadOpenOrders} className="text-slate-400 hover:text-slate-700"><RefreshCw className="w-4 h-4" /></button>
+            </div>
+            <div className="space-y-1 max-h-96 overflow-auto">
+              {orders.length === 0 && <div className="text-sm text-slate-400">No open orders.</div>}
+              {orders.map((o) => (
+                <button key={o.key} onClick={() => selectOrder(o)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                  <div className="font-medium text-slate-900">{o.storeName || "—"} &middot; {o.lines.length} item{o.lines.length > 1 ? "s" : ""}</div>
+                  <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_requested})`).join(", ")}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className={card}>
+            <h3 className="text-sm font-semibold text-slate-900 mb-3">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
+            {!selectedOrder && <div className="text-sm text-slate-400">Select an order to auto-generate its pick list.</div>}
+            {selectedOrder && planLoading && <div className="text-sm text-slate-400">Finding pick locations...</div>}
+            {selectedOrder && !planLoading && (
+              <>
+                <table className="w-full text-sm mb-4">
+                  <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium">Pick from</th><th className="py-1 font-medium text-right">Qty</th></tr></thead>
+                  <tbody>
+                    {plan.map((line) => (
+                      <tr key={line.request_id} className="border-b border-slate-100 last:border-0 align-top">
+                        <td className="py-1 font-mono">{line.sku_code}</td>
+                        <td className="py-1">
+                          {line.allocations.length === 0 && <span className="text-red-600 text-xs">No stock available</span>}
+                          {line.allocations.map((a) => <div key={a.location_code} className="font-mono text-xs">{a.location_code} <span className="text-slate-500">&times;{a.qty}</span></div>)}
+                        </td>
+                        <td className="py-1 text-right">
+                          {line.qty_requested}
+                          {line.shortage > 0 && <div className="text-xs text-red-600">short {line.shortage}</div>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <Field label="Picked/packed by"><input className={inputCls} value={pickMeta.party_name} onChange={(e) => setPickMeta({ party_name: e.target.value })} /></Field>
+                <button onClick={confirmPick} className={btnPrimary}>Confirm pick & dispatch order</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "verify" && (
+        <div className={`${card} max-w-md`}>
+          <p className="text-xs text-slate-500 mb-3">Enter what the pick list expected, then scan the actual units pulled — scanning the same SKU again just adds to the count.</p>
+          <div className="grid grid-cols-2 gap-3 mb-3">
+            <Field label="SKU on pick list"><input className={inputCls} value={verifyExpected.sku_code_requested} onChange={(e) => setVerifyExpected({ ...verifyExpected, sku_code_requested: e.target.value })} /></Field>
+            <Field label="Quantity on pick list"><input className={inputCls} type="number" value={verifyExpected.qty_requested} onChange={(e) => setVerifyExpected({ ...verifyExpected, qty_requested: e.target.value })} /></Field>
+          </div>
+          <div className="mb-3">
+            <span className="block text-xs font-medium text-slate-500 mb-1">Scan actual units</span>
+            <ScanField value={verifyScanValue} onChange={setVerifyScanValue} onScan={handleVerifyScan} refocusKey={verifyRefocusTick} placeholder="Scan a unit, then press Enter" />
+          </div>
+          {verifyScanned.sku_code && (
+            <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 mb-3 text-sm flex items-center justify-between">
+              <span>Scanned <span className="font-mono">{verifyScanned.sku_code}</span> &times; <strong>{verifyScanned.qty}</strong></span>
+              <button onClick={resetVerifyScan} className="text-xs text-slate-400 hover:underline">Reset</button>
+            </div>
+          )}
+          <button onClick={submitVerify} className={btnPrimary}>Log verification</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Inbound({ rest }) {
   const [meta, setMeta] = useState({ party_name: "", txn_type: "purchase" });
-  const [lines, setLines] = useState([{ sku_code: "", qty: "" }]);
+  const [lines, setLines] = useState([]);
+  const [entryMode, setEntryMode] = useState("scan"); // "scan" | "manual"
+  const [scanValue, setScanValue] = useState("");
+  const [scanFlash, setScanFlash] = useState(null); // {sku_code, qty} briefly, for visual confirmation
+  const [refocusTick, setRefocusTick] = useState(0);
   const [fileName, setFileName] = useState("");
   const [plan, setPlan] = useState(null); // null until generated
   const [planLoading, setPlanLoading] = useState(false);
@@ -527,6 +815,21 @@ function Inbound({ rest }) {
   const updateLine = (i, patch) => setLines((ls) => ls.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
   const addLine = () => setLines((ls) => [...ls, { sku_code: "", qty: "" }]);
   const removeLine = (i) => setLines((ls) => ls.filter((_, idx) => idx !== i));
+
+  // Each scan = one physical unit. Scanning the same SKU again just
+  // increments its quantity — no typing needed at all for a normal receipt.
+  const handleScan = (code) => {
+    setLines((ls) => {
+      const idx = ls.findIndex((l) => l.sku_code === code);
+      if (idx === -1) return [...ls, { sku_code: code, qty: "1" }];
+      const copy = [...ls];
+      copy[idx] = { ...copy[idx], qty: String(Number(copy[idx].qty || 0) + 1) };
+      return copy;
+    });
+    setScanFlash({ sku_code: code, at: Date.now() });
+    setScanValue("");
+    setRefocusTick((t) => t + 1);
+  };
 
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
@@ -560,7 +863,7 @@ function Inbound({ rest }) {
   const generatePlan = async () => {
     const validLines = lines.filter((l) => l.sku_code && Number(l.qty) > 0).map((l) => ({ sku_code: l.sku_code, qty: Number(l.qty) }));
     if (!meta.party_name) { setError("Enter the supplier/vendor name for this shipment."); return; }
-    if (validLines.length === 0) { setError("Add at least one SKU and quantity, or upload a packing list."); return; }
+    if (validLines.length === 0) { setError("Scan or add at least one SKU, or upload a packing list."); return; }
     setError(""); setSuccess(""); setPlanLoading(true);
     try {
       const result = await planPutaway(rest, validLines);
@@ -591,13 +894,15 @@ function Inbound({ rest }) {
       }));
       await bulkInsert(rest, "inbound_transactions", records, 500);
       setSuccess(`Put away ${plan.length} SKU(s) from ${meta.party_name}. Stock updated at every assigned location.`);
-      setPlan(null); setLines([{ sku_code: "", qty: "" }]); setFileName(""); setMeta({ party_name: "", txn_type: "purchase" });
+      setPlan(null); setLines([]); setFileName(""); setMeta({ party_name: "", txn_type: "purchase" });
     } catch (err) {
       setError(err.message.includes("foreign key") ? "Some SKU codes aren't in the master list yet — add them first (Dashboard or Bulk upload SKUs)." : err.message);
     } finally {
       setBusy(false);
     }
   };
+
+  const totalUnits = lines.reduce((s, l) => s + (Number(l.qty) || 0), 0);
 
   return (
     <div>
@@ -606,32 +911,68 @@ function Inbound({ rest }) {
 
       {!plan && (
         <div className={`${card} max-w-xl`}>
-          <p className="text-xs text-slate-500 mb-3">List what you received (manually, or upload a packing list/scan export below) — locations are assigned automatically: existing SKUs consolidate onto their current shelf, new SKUs claim the next empty one.</p>
-          <Field label="Supplier / vendor name"><input className={inputCls} value={meta.party_name} onChange={(e) => setMeta({ ...meta, party_name: e.target.value })} placeholder="e.g. Aramex" /></Field>
-          <Field label="Transaction type">
-            <select className={inputCls} value={meta.txn_type} onChange={(e) => setMeta({ ...meta, txn_type: e.target.value })}>
-              <option value="purchase">Purchase</option>
-              <option value="returns">Returns</option>
-              <option value="retrieval">Retrieval</option>
-            </select>
-          </Field>
+          <p className="text-xs text-slate-500 mb-3">Locations are assigned automatically once you're done: existing SKUs consolidate onto their current shelf, new SKUs claim the next empty one.</p>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Supplier / vendor name"><input className={inputCls} value={meta.party_name} onChange={(e) => setMeta({ ...meta, party_name: e.target.value })} placeholder="e.g. Aramex" /></Field>
+            <Field label="Transaction type">
+              <select className={inputCls} value={meta.txn_type} onChange={(e) => setMeta({ ...meta, txn_type: e.target.value })}>
+                <option value="purchase">Purchase</option>
+                <option value="returns">Returns</option>
+                <option value="retrieval">Retrieval</option>
+              </select>
+            </Field>
+          </div>
+
+          <div className="flex gap-1 my-3">
+            <button onClick={() => setEntryMode("scan")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "scan" ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>Scan mode</button>
+            <button onClick={() => setEntryMode("manual")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "manual" ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>Manual entry</button>
+          </div>
+
+          {entryMode === "scan" && (
+            <div className="mb-4">
+              <span className="block text-xs font-medium text-slate-500 mb-1">Scan each unit — the same SKU scanned again just adds to its count</span>
+              <ScanField value={scanValue} onChange={setScanValue} onScan={handleScan} refocusKey={refocusTick} placeholder="Scan or type a SKU code, then press Enter" />
+              {scanFlash && <div className="text-xs text-emerald-700 mt-1">✓ counted {scanFlash.sku_code}</div>}
+            </div>
+          )}
+
+          {entryMode === "manual" && (
+            <div className="space-y-2 mb-3">
+              {lines.length === 0 && <div className="text-sm text-slate-400 mb-2">No lines yet — add one below.</div>}
+              {lines.map((line, i) => (
+                <div key={i} className="flex gap-2 items-start">
+                  <div className="flex-1"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
+                  <input className={`${inputCls} w-24`} type="number" min="1" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
+                  <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2">&times;</button>
+                </div>
+              ))}
+              <button type="button" onClick={addLine} className={btnSecondary}>+ Add another SKU</button>
+            </div>
+          )}
 
           <div className="mb-3">
-            <span className="block text-xs font-medium text-slate-500 mb-1">Upload a packing list (optional — fills in the lines below)</span>
+            <span className="block text-xs font-medium text-slate-500 mb-1">Or upload a packing list (fills in the lines below, works with either mode)</span>
             <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="text-sm" />
-            {fileName && <div className="text-xs text-slate-500 mt-1">{lines.length} SKU line(s) loaded from {fileName}</div>}
+            {fileName && <div className="text-xs text-slate-500 mt-1">Loaded from {fileName}</div>}
           </div>
 
-          <div className="space-y-2 mb-3">
-            {lines.map((line, i) => (
-              <div key={i} className="flex gap-2 items-start">
-                <div className="flex-1"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
-                <input className={`${inputCls} w-24`} type="number" min="1" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
-                <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2">&times;</button>
+          {lines.length > 0 && (
+            <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 mb-4 text-sm">
+              <div className="flex justify-between mb-1"><span className="font-medium text-slate-700">{lines.length} SKU line(s), {totalUnits} unit(s) total</span></div>
+              <div className="max-h-32 overflow-auto space-y-1">
+                {lines.map((l, i) => (
+                  <div key={i} className="flex items-center justify-between text-xs">
+                    <span className="font-mono">{l.sku_code}</span>
+                    <div className="flex items-center gap-2">
+                      <input className="border border-slate-300 rounded px-1.5 py-0.5 w-14 text-right" type="number" min="0" value={l.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
+                      <button onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600">&times;</button>
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-          <button type="button" onClick={addLine} className={`${btnSecondary} mb-4`}>+ Add another SKU</button>
+            </div>
+          )}
+
           <div><button onClick={generatePlan} disabled={planLoading} className={btnPrimary}>{planLoading ? "Assigning locations..." : "Generate putaway list"}</button></div>
         </div>
       )}
@@ -1047,7 +1388,7 @@ function BulkUpload({ rest }) {
   );
 }
 
-function ManageLocations({ rest }) {
+function ManageLocations({ rest, rpc }) {
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -1062,6 +1403,9 @@ function ManageLocations({ rest }) {
   const [filterText, setFilterText] = useState("");
   const [previewRows, setPreviewRows] = useState(null);
 
+  const [orphaned, setOrphaned] = useState([]);
+  const [moveTarget, setMoveTarget] = useState({});
+
   const loadSummary = useCallback(async () => {
     try {
       const [active, inactive, empty] = await Promise.all([
@@ -1073,7 +1417,40 @@ function ManageLocations({ rest }) {
     } catch { /* summary is a nice-to-have, ignore failures */ }
   }, [rest]);
 
-  useEffect(() => { loadSummary(); }, [loadSummary]);
+  const loadOrphaned = useCallback(async () => {
+    try {
+      const rows = await rest("orphaned_stock?select=sku_code,location_code,quantity&order=location_code");
+      setOrphaned(rows || []);
+    } catch (err) {
+      // don't surface as an error banner if the patch simply hasn't been run yet
+      if (!err.message.includes("does not exist")) setError(err.message);
+    }
+  }, [rest]);
+
+  useEffect(() => { loadSummary(); loadOrphaned(); }, [loadSummary, loadOrphaned]);
+
+  const reactivateLocation = async (location_code) => {
+    setError(""); setSuccess("");
+    try {
+      await rest(`locations?location_code=eq.${encodeURIComponent(location_code)}`, { method: "PATCH", body: JSON.stringify({ is_active: true }), prefer: "return=minimal" });
+      setSuccess(`${location_code} reactivated — its stock is no longer flagged as orphaned.`);
+      loadOrphaned(); loadSummary();
+    } catch (err) { setError(err.message); }
+  };
+
+  const moveStock = async (row) => {
+    const key = `${row.sku_code}|${row.location_code}`;
+    const newLoc = (moveTarget[key] || "").trim();
+    if (!newLoc) { setError("Enter a destination location first."); return; }
+    setError(""); setSuccess("");
+    try {
+      await rpc("adjust_stock", { p_sku: row.sku_code, p_location: newLoc, p_new_qty: row.quantity, p_reason: `Relocated from inactive ${row.location_code}` });
+      await rpc("adjust_stock", { p_sku: row.sku_code, p_location: row.location_code, p_new_qty: 0, p_reason: "Relocated off inactive location" });
+      setSuccess(`Moved ${row.quantity} of ${row.sku_code} from ${row.location_code} to ${newLoc}.`);
+      setMoveTarget((m) => { const c = { ...m }; delete c[key]; return c; });
+      loadOrphaned(); loadSummary();
+    } catch (err) { setError(err.message); }
+  };
 
   // Reads either a proper location_code column, OR — matching your rack
   // sheet — a headerless grid where every non-blank cell is a location code.
@@ -1205,6 +1582,36 @@ function ManageLocations({ rest }) {
               </div>
             )}
           </div>
+        )}
+      </div>
+
+      <div className={card}>
+        <h3 className="text-sm font-semibold text-slate-900 mb-1">Orphaned stock</h3>
+        <p className="text-xs text-slate-500 mb-3">Stock still sitting on a location you've deactivated (like L4/L5) — it won't show up as a pick option, but it's still physically there and worth resolving deliberately: either reactivate the location, or move the stock to an active one.</p>
+        {orphaned.length === 0 && <div className="text-sm text-slate-400">None — nothing is sitting on a deactivated location.</div>}
+        {orphaned.length > 0 && (
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium">Location</th><th className="py-1 font-medium text-right">Qty</th><th className="py-1 font-medium text-right">Fix</th></tr></thead>
+            <tbody>
+              {orphaned.map((r) => {
+                const key = `${r.sku_code}|${r.location_code}`;
+                return (
+                  <tr key={key} className="border-b border-slate-100 last:border-0">
+                    <td className="py-1.5 font-mono">{r.sku_code}</td>
+                    <td className="py-1.5 font-mono text-xs">{r.location_code}</td>
+                    <td className="py-1.5 text-right">{r.quantity}</td>
+                    <td className="py-1.5 text-right">
+                      <div className="flex justify-end gap-2 items-center">
+                        <input className="border border-slate-300 rounded px-2 py-1 text-xs w-28" placeholder="Move to..." value={moveTarget[key] || ""} onChange={(e) => setMoveTarget((m) => ({ ...m, [key]: e.target.value }))} />
+                        <button onClick={() => moveStock(r)} className="text-blue-700 text-xs hover:underline">Move</button>
+                        <button onClick={() => reactivateLocation(r.location_code)} className="text-emerald-700 text-xs hover:underline">Reactivate bin</button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         )}
       </div>
     </div>
@@ -1346,7 +1753,7 @@ export default function App() {
         {page === "ledger" && <Ledger rest={rest} />}
         {page === "summary" && <Summary rest={rest} rpc={rpc} />}
         {page === "bulk" && isPrivileged && <BulkUpload rest={rest} />}
-        {page === "locations" && isPrivileged && <ManageLocations rest={rest} />}
+        {page === "locations" && isPrivileged && <ManageLocations rest={rest} rpc={rpc} />}
         {page === "team" && isAdmin && <TeamAdmin rest={rest} />}
       </div>
     </div>
