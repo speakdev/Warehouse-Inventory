@@ -713,9 +713,9 @@ function Replenishment({ rest, rpc }) {
           <div className="space-y-2 mb-3">
             {orderLines.map((line, i) => (
               <div key={i} className="flex gap-2 items-start">
-                <div className="flex-1"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
-                <input className={`${inputCls} w-24`} type="number" min="1" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
-                <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2">&times;</button>
+                <div className="flex-1 min-w-0"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
+                <input className={`${inputCls} w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
+                <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2 shrink-0">&times;</button>
               </div>
             ))}
           </div>
@@ -941,9 +941,9 @@ function Inbound({ rest }) {
               {lines.length === 0 && <div className="text-sm text-slate-400 mb-2">No lines yet — add one below.</div>}
               {lines.map((line, i) => (
                 <div key={i} className="flex gap-2 items-start">
-                  <div className="flex-1"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
-                  <input className={`${inputCls} w-24`} type="number" min="1" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value })} />
-                  <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2">&times;</button>
+                  <div className="flex-1 min-w-0"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
+                  <input className={`${inputCls} w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
+                  <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2 shrink-0">&times;</button>
                 </div>
               ))}
               <button type="button" onClick={addLine} className={btnSecondary}>+ Add another SKU</button>
@@ -1159,12 +1159,19 @@ function Ledger({ rest }) {
 }
 
 function Summary({ rest, rpc }) {
-  const [countForm, setCountForm] = useState({ sku_code: "", counted_qty: "" });
   const [rows, setRows] = useState([]);
   const [page, setPage] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+
+  // A count session covers many different SKUs at once — scan a unit,
+  // it tallies onto that SKU; scan a different SKU next, it starts (or adds
+  // to) that one. Submitting logs every unique SKU's counted quantity.
+  const [tally, setTally] = useState({}); // { sku_code: qty }
+  const [scanValue, setScanValue] = useState("");
+  const [refocusTick, setRefocusTick] = useState(0);
+  const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -1179,31 +1186,67 @@ function Summary({ rest, rpc }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const submitCount = async (e) => {
-    e.preventDefault();
-    if (!countForm.sku_code || countForm.counted_qty === "") { setError("SKU code and counted quantity are required."); return; }
-    setError(""); setSuccess("");
+  const handleScan = (code) => {
+    setTally((prev) => ({ ...prev, [code]: (prev[code] || 0) + 1 }));
+    setScanValue("");
+    setRefocusTick((t) => t + 1);
+  };
+
+  const updateTallyQty = (sku, qty) => setTally((prev) => ({ ...prev, [sku]: Number(qty.replace(/[^0-9]/g, "")) || 0 }));
+  const removeTallyEntry = (sku) => setTally((prev) => { const c = { ...prev }; delete c[sku]; return c; });
+
+  const submitAllCounts = async () => {
+    const entries = Object.entries(tally);
+    if (entries.length === 0) { setError("Scan at least one unit first."); return; }
+    setBusy(true); setError(""); setSuccess("");
     try {
-      await rpc("record_daily_count", { p_sku: countForm.sku_code, p_counted_qty: Number(countForm.counted_qty) });
-      setSuccess(`Count logged for ${countForm.sku_code}.`);
-      setCountForm({ sku_code: "", counted_qty: "" });
+      for (const [sku_code, counted_qty] of entries) {
+        await rpc("record_daily_count", { p_sku: sku_code, p_counted_qty: counted_qty });
+      }
+      setSuccess(`Logged counts for ${entries.length} unique SKU(s).`);
+      setTally({});
       setPage(0);
       load();
     } catch (err) {
       setError(err.message.includes("does not exist") ? "Run schema_patch_2.sql in Supabase first to enable daily counts." : err.message);
+    } finally {
+      setBusy(false);
     }
   };
+
+  const tallyEntries = Object.entries(tally);
 
   return (
     <div>
       <h2 className="text-base font-semibold text-slate-900 mb-4">Daily summary</h2>
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
-      <form onSubmit={submitCount} className={`${card} max-w-md mb-5`}>
-        <p className="text-xs text-slate-500 mb-3">Enter today's physical count for a SKU. Open/close stock and the variance are calculated automatically from live system stock.</p>
-        <Field label="SKU code"><SkuSearchInput rest={rest} value={countForm.sku_code} onChange={(v) => setCountForm({ ...countForm, sku_code: v })} onSelect={(r) => setCountForm({ ...countForm, sku_code: r.sku_code })} /></Field>
-        <Field label="Physically counted quantity"><input className={inputCls} type="number" min="0" value={countForm.counted_qty} onChange={(e) => setCountForm({ ...countForm, counted_qty: e.target.value })} /></Field>
-        <button className={btnPrimary} type="submit">Log count</button>
-      </form>
+
+      <div className={`${card} max-w-lg mb-5`}>
+        <p className="text-xs text-slate-500 mb-3">Count as many different SKUs as you need in one session — scan a unit and it tallies onto that SKU; scan a different SKU next and it starts its own tally. Open/close stock and variance are calculated automatically once you submit.</p>
+        <div className="mb-3">
+          <span className="block text-xs font-medium text-slate-500 mb-1">Scan a unit</span>
+          <ScanField value={scanValue} onChange={setScanValue} onScan={handleScan} refocusKey={refocusTick} placeholder="Scan or type a SKU code, then press Enter" />
+        </div>
+
+        {tallyEntries.length > 0 && (
+          <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 mb-3">
+            <div className="text-xs font-medium text-slate-600 mb-2">{tallyEntries.length} unique SKU(s) counted this session</div>
+            <div className="max-h-48 overflow-auto space-y-1">
+              {tallyEntries.map(([sku, qty]) => (
+                <div key={sku} className="flex items-center justify-between text-sm">
+                  <span className="font-mono">{sku}</span>
+                  <div className="flex items-center gap-2">
+                    <input className="border border-slate-300 rounded px-1.5 py-0.5 w-16 text-right text-xs bg-white text-slate-900" type="text" inputMode="numeric" pattern="[0-9]*" value={qty} onChange={(e) => updateTallyQty(sku, e.target.value)} />
+                    <button onClick={() => removeTallyEntry(sku)} className="text-slate-400 hover:text-red-600">&times;</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <button onClick={submitAllCounts} disabled={busy || tallyEntries.length === 0} className={btnPrimary}>{busy ? "Logging..." : `Log counts for ${tallyEntries.length || ""} SKU(s)`}</button>
+      </div>
 
       <div className={card}>
         <table className="w-full text-sm">
