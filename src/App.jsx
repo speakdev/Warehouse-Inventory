@@ -718,7 +718,7 @@ function Replenishment({ rest, rpc }) {
             {orderLines.map((line, i) => (
               <div key={i} className="flex gap-2 items-start">
                 <div className="flex-1 min-w-0"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
-                <input className={`${inputCls} w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
+                <input className={`${inputCls} !w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
                 <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2 shrink-0">&times;</button>
               </div>
             ))}
@@ -947,7 +947,7 @@ function Inbound({ rest }) {
               {lines.map((line, i) => (
                 <div key={i} className="flex gap-2 items-start">
                   <div className="flex-1 min-w-0"><SkuSearchInput rest={rest} value={line.sku_code} onChange={(v) => updateLine(i, { sku_code: v })} onSelect={(r) => updateLine(i, { sku_code: r.sku_code })} placeholder="SKU code" /></div>
-                  <input className={`${inputCls} w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
+                  <input className={`${inputCls} !w-20 shrink-0 bg-white text-slate-900`} type="text" inputMode="numeric" pattern="[0-9]*" placeholder="Qty" value={line.qty} onChange={(e) => updateLine(i, { qty: e.target.value.replace(/[^0-9]/g, "") })} />
                   <button type="button" onClick={() => removeLine(i)} className="text-slate-400 hover:text-red-600 px-2 py-2 shrink-0">&times;</button>
                 </div>
               ))}
