@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { LogOut, Search, Plus, Package, ArrowDownToLine, ArrowUpFromLine, ClipboardList, LayoutDashboard, ScanLine, RefreshCw, AlertCircle, CheckCircle2, ListTree, UploadCloud, ClipboardCheck, ChevronLeft, ChevronRight, Trash2, Pencil, MapPin } from "lucide-react";
 import * as XLSX from "xlsx";
 
@@ -542,8 +542,8 @@ async function planPutaway(rest, lines) {
 
 function planPickAllocations(rpc, lines) {
   return Promise.all(lines.map(async (line) => {
-    const locs = (await rpc("get_pick_locations", { p_sku: line.sku_code, p_qty: line.qty_requested })) || [];
-    let remaining = line.qty_requested;
+    const locs = (await rpc("get_pick_locations", { p_sku: line.sku_code, p_qty: line.qty_remaining })) || [];
+    let remaining = line.qty_remaining;
     const allocations = [];
     for (const l of locs) {
       if (remaining <= 0) break;
@@ -583,12 +583,13 @@ function Replenishment({ rest, rpc }) {
 
   const loadOpenOrders = useCallback(async () => {
     try {
-      const rows = await rest("replenishment_requests?select=id,order_id,sku_code,qty_requested,status,store_id,stores(name)&status=eq.open&order=order_id.desc.nullslast&limit=1000");
+      const rows = await rest("open_request_lines?select=request_id,order_id,sku_code,qty_requested,qty_picked,qty_remaining,store_name&qty_remaining=gt.0&order=order_id.desc.nullslast&limit=1000");
+      if ((rows || []).length >= 1000) setError("Showing the first 1,000 open lines only. Finish these orders, then refresh to see the rest.");
       const groups = new Map();
       (rows || []).forEach((r) => {
-        const key = r.order_id ?? `solo-${r.id}`;
-        if (!groups.has(key)) groups.set(key, { orderId: r.order_id, storeName: r.stores?.name, lines: [] });
-        groups.get(key).lines.push({ request_id: r.id, sku_code: r.sku_code, qty_requested: r.qty_requested });
+        const key = r.order_id ?? `solo-${r.request_id}`;
+        if (!groups.has(key)) groups.set(key, { orderId: r.order_id, storeName: r.store_name, lines: [] });
+        groups.get(key).lines.push({ request_id: r.request_id, sku_code: r.sku_code, qty_requested: r.qty_requested, qty_picked: r.qty_picked, qty_remaining: r.qty_remaining });
       });
       setOrders([...groups.entries()].map(([key, v]) => ({ key, ...v })));
     } catch (err) { setError(err.message); }
@@ -638,17 +639,20 @@ function Replenishment({ rest, rpc }) {
       });
       if (txns.length === 0) { setError("Nothing allocated — no stock available for any line."); return; }
       await rest("replenishment_transactions", { method: "POST", body: JSON.stringify(txns), prefer: "return=minimal" });
-      const fullyCovered = plan.filter((l) => l.shortage === 0).map((l) => l.request_id);
-      if (fullyCovered.length > 0) {
-        await rest(`replenishment_requests?id=in.(${fullyCovered.join(",")})`, { method: "PATCH", body: JSON.stringify({ status: "issued" }) });
-      }
+      // The database marks each request "issued" itself once it is fully picked,
+      // and refuses any pick that would exceed the quantity requested.
       const shortLines = plan.filter((l) => l.shortage > 0);
       setSuccess(shortLines.length === 0
         ? `Order picked and dispatched — ${txns.length} pick(s) logged, stock updated.`
         : `Picked what was available (${txns.length} pick(s) logged). ${shortLines.length} line(s) still short — those stay open.`);
       setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" });
       loadOpenOrders();
-    } catch (err) { setError(err.message); }
+    } catch (err) {
+      setError(err.message.includes("Over-pick blocked")
+        ? "Someone else already picked part of this order. Nothing was changed — refresh the list and try again."
+        : err.message);
+      loadOpenOrders();
+    }
   };
 
   // Scan mode for verification: scanning the same SKU repeatedly just
@@ -736,7 +740,7 @@ function Replenishment({ rest, rpc }) {
               {orders.map((o) => (
                 <button key={o.key} onClick={() => selectOrder(o)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
                   <div className="font-medium text-slate-900">{o.storeName || "—"} &middot; {o.lines.length} item{o.lines.length > 1 ? "s" : ""}</div>
-                  <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_requested})`).join(", ")}</div>
+                  <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_remaining}${l.qty_picked > 0 ? ` left of ${l.qty_requested}` : ""})`).join(", ")}</div>
                 </button>
               ))}
             </div>
@@ -759,7 +763,8 @@ function Replenishment({ rest, rpc }) {
                           {line.allocations.map((a) => <div key={a.location_code} className="font-mono text-xs">{a.location_code} <span className="text-slate-500">&times;{a.qty}</span></div>)}
                         </td>
                         <td className="py-1 text-right">
-                          {line.qty_requested}
+                          {line.qty_remaining}
+                          {line.qty_picked > 0 && <div className="text-xs text-slate-500">of {line.qty_requested}, {line.qty_picked} done</div>}
                           {line.shortage > 0 && <div className="text-xs text-red-600">short {line.shortage}</div>}
                         </td>
                       </tr>
@@ -1451,14 +1456,11 @@ function ManageLocations({ rest, rpc }) {
 
   const loadSummary = useCallback(async () => {
     try {
-      const [active, inactive, empty] = await Promise.all([
-        rest("locations?select=location_code&is_active=eq.true&limit=20000"),
-        rest("locations?select=location_code&is_active=eq.false&limit=20000"),
-        rest("empty_locations?select=location_code&limit=20000"),
-      ]);
-      setSummary({ active: active?.length ?? 0, inactive: inactive?.length ?? 0, empty: empty?.length ?? 0 });
+      const r = await rpc("location_summary", {});
+      const row = Array.isArray(r) ? r[0] : r;
+      setSummary({ active: Number(row?.active_count ?? 0), inactive: Number(row?.inactive_count ?? 0), empty: Number(row?.empty_count ?? 0) });
     } catch { /* summary is a nice-to-have, ignore failures */ }
-  }, [rest]);
+  }, [rpc]);
 
   const loadOrphaned = useCallback(async () => {
     try {
@@ -1714,6 +1716,23 @@ function TeamAdmin({ rest }) {
   );
 }
 
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="max-w-md mx-auto mt-16 text-center">
+          <div className="text-sm font-semibold text-slate-900 mb-1">This page hit a problem</div>
+          <div className="text-xs text-slate-500 mb-4">{String(this.state.error.message || this.state.error)}</div>
+          <button className="px-3 py-2 rounded-md bg-blue-600 text-white text-sm" onClick={() => this.setState({ error: null })}>Try again</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [role, setRole] = useState(null);
@@ -1789,6 +1808,7 @@ export default function App() {
         </div>
       </div>
       <div className="flex-1 p-6 overflow-auto">
+        <ErrorBoundary key={page}>
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} />}
@@ -1798,6 +1818,7 @@ export default function App() {
         {page === "bulk" && isPrivileged && <BulkUpload rest={rest} />}
         {page === "locations" && isPrivileged && <ManageLocations rest={rest} rpc={rpc} />}
         {page === "team" && isAdmin && <TeamAdmin rest={rest} />}
+        </ErrorBoundary>
       </div>
     </div>
   );
