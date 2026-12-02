@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { LogOut, Search, Plus, Package, ArrowDownToLine, ArrowUpFromLine, ClipboardList, LayoutDashboard, ScanLine, RefreshCw, AlertCircle, CheckCircle2, ListTree, UploadCloud, ClipboardCheck, ChevronLeft, ChevronRight, Trash2, Pencil, MapPin } from "lucide-react";
+import { LogOut, Search, Plus, Package, ArrowDownToLine, ClipboardList, LayoutDashboard, ScanLine, RefreshCw, AlertCircle, CheckCircle2, ListTree, UploadCloud, ClipboardCheck, ChevronLeft, ChevronRight, Trash2, Pencil, MapPin, BarChart3 } from "lucide-react";
 import * as XLSX from "xlsx";
+import { parseQty, applyScan, downloadCsv, chunk } from "./scanLogic.js";
 
 const SUPABASE_URL = "https://zaakpcdkxdvpfribryvt.supabase.co";
 const ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InphYWtwY2RreGR2cGZyaWJyeXZ0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODgxODMxMTIsImV4cCI6MjEwMzc1OTExMn0.vwxS6XgPwAu_IhnMeiF_a7XaLhsR5md_qM4jAKMIMxY";
@@ -19,7 +20,9 @@ function useSupabase(accessToken) {
     });
     if (!res.ok) {
       const text = await res.text();
-      throw new Error(text || `Request failed (${res.status})`);
+      let message = text;
+      try { const j = JSON.parse(text); message = j.message || j.error_description || j.msg || text; } catch { /* not JSON, keep raw text */ }
+      throw new Error(message || `Request failed (${res.status})`);
     }
     const text = await res.text();
     return text ? JSON.parse(text) : null;
@@ -175,6 +178,74 @@ function ScanField({ value, onChange, onScan, placeholder, refocusKey }) {
         }
       }}
     />
+  );
+}
+
+function usePersistentFlag(key, initial = false) {
+  const [value, setValue] = useState(() => {
+    try { const v = window.localStorage.getItem(key); return v === null ? initial : v === "1"; } catch { return initial; }
+  });
+  const set = (v) => {
+    setValue(v);
+    try { window.localStorage.setItem(key, v ? "1" : "0"); } catch { /* storage unavailable, setting just won't persist */ }
+  };
+  return [value, set];
+}
+
+// Scan-to-confirm: scan the bin label, then the item. A line is only ticked
+// when the item is scanned at the bin the list says, so a wrong shelf or a
+// wrong product is caught before stock is saved.
+function ScanConfirm({ items, confirmed, setConfirmed, verb = "Confirm" }) {
+  const [scanValue, setScanValue] = useState("");
+  const [currentLoc, setCurrentLoc] = useState("");
+  const [msg, setMsg] = useState(null);
+  const [tick, setTick] = useState(0);
+
+  const handleScan = (code) => {
+    const r = applyScan({ items, confirmed, currentLoc, code });
+    if (r.confirmed !== confirmed) setConfirmed(r.confirmed);
+    setCurrentLoc(r.currentLoc);
+    setMsg(r.msg);
+    setScanValue("");
+    setTick((t) => t + 1);
+  };
+
+  const toggleByHand = (key) => {
+    const next = new Set(confirmed);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    setConfirmed(next);
+  };
+
+  const sorted = [...items].sort((a, b) => (a.location_code || "").localeCompare(b.location_code || "", undefined, { numeric: true }) || a.sku_code.localeCompare(b.sku_code));
+  const done = items.filter((it) => confirmed.has(it.key)).length;
+  const tone = msg?.type === "error" ? "text-red-600" : msg?.type === "warn" ? "text-amber-700" : "text-emerald-700";
+
+  return (
+    <div className="border border-blue-200 bg-blue-50/40 rounded-lg p-3 mb-4 print:hidden">
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-sm font-semibold text-slate-900">Scan to confirm</span>
+        <span className="text-xs text-slate-600">{done} of {items.length} confirmed</span>
+      </div>
+      <ScanField value={scanValue} onChange={setScanValue} onScan={handleScan} refocusKey={tick} placeholder="Scan the bin label, then the item" />
+      <div className="flex items-center gap-2 mt-2 text-xs">
+        <span className="text-slate-500">Current bin:</span>
+        <span className="font-mono font-medium">{currentLoc || "none yet"}</span>
+      </div>
+      {msg && <div className={`text-xs mt-1 ${tone}`}>{msg.text}</div>}
+      <div className="max-h-56 overflow-auto mt-3 border-t border-blue-100">
+        {sorted.map((it) => {
+          const ok = confirmed.has(it.key);
+          return (
+            <div key={it.key} className={`flex items-center justify-between py-1 text-xs border-b border-blue-100/60 last:border-0 ${ok ? "text-slate-400" : "text-slate-800"}`}>
+              <span><span className="font-mono">{it.location_code || "?"}</span> &middot; <span className="font-mono">{it.sku_code}</span> &times;{it.qty}</span>
+              <button type="button" onClick={() => toggleByHand(it.key)} className={ok ? "text-emerald-700" : "text-slate-400 hover:text-blue-700"} title={ok ? "Tap to undo" : "Confirm by hand (label won't scan)"}>
+                {ok ? "✓ done" : `${verb} by hand`}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -399,15 +470,7 @@ function findColumn(sampleRow, candidates) {
   return null;
 }
 
-async function bulkInsert(rest, table, records, batchSize, setProgress) {
-  for (let i = 0; i < records.length; i += batchSize) {
-    const batch = records.slice(i, i + batchSize);
-    await rest(table, { method: "POST", body: JSON.stringify(batch), prefer: "return=minimal" });
-    if (setProgress) setProgress({ done: Math.min(i + batchSize, records.length), total: records.length });
-  }
-}
-
-function BulkReplenishRequest({ rest, stores, onDone }) {
+function BulkReplenishRequest({ rpc, stores, onDone }) {
   const [fileName, setFileName] = useState("");
   const [parsed, setParsed] = useState([]);
   const [unmatchedStore, setUnmatchedStore] = useState("");
@@ -443,7 +506,8 @@ function BulkReplenishRequest({ rest, stores, onDone }) {
         if (!sku || !storeName) continue;
         const storeId = storeByName.get(storeName.toLowerCase());
         if (!storeId) { if (!firstUnmatched) firstUnmatched = storeName; continue; }
-        const qty = qtyKey ? Number(row[qtyKey] ?? 1) || 1 : 1;
+        const qty = qtyKey ? parseQty(row[qtyKey]) : 1;
+        if (qty <= 0) continue;
         const key = `${sku}|${storeId}`;
         tally.set(key, (tally.get(key) || 0) + qty);
       }
@@ -474,18 +538,18 @@ function BulkReplenishRequest({ rest, stores, onDone }) {
       setProgress({ done: 0, total });
       let ordersCreated = 0;
       for (const [storeId, lines] of byStore.entries()) {
-        const orderRows = await rest("replenishment_orders", { method: "POST", body: JSON.stringify({ store_id: storeId }), prefer: "return=representation" });
-        const orderId = orderRows[0].id;
-        const records = lines.map((l) => ({ sku_code: l.sku_code, store_id: l.store_id, qty_requested: l.qty_requested, order_id: orderId }));
-        await bulkInsert(rest, "replenishment_requests", records, 500, (p) => setProgress({ done: done + p.done, total }));
+        // One call per store: the order and every line are saved together, or
+        // not at all - a failed upload can never leave half an order behind.
+        await rpc("create_replenishment_order", { p_store_id: storeId, p_lines: lines.map((l) => ({ sku_code: l.sku_code, qty: l.qty_requested })) });
         done += lines.length;
+        setProgress({ done, total });
         ordersCreated += 1;
       }
       setSuccess(`Created ${ordersCreated} order(s) covering ${total} SKU lines.`);
       setParsed([]); setFileName(""); setProgress(null);
       onDone?.();
     } catch (err) {
-      setError(err.message.includes("foreign key") ? "Some SKU codes in that file aren't in the master list yet — add them first (Dashboard or Bulk upload SKUs)." : err.message);
+      setError(err.message);
     } finally {
       setBusy(false);
     }
@@ -511,47 +575,22 @@ function BulkReplenishRequest({ rest, stores, onDone }) {
   );
 }
 
-// Auto-assigns a put-away location per line: if the SKU already has stock
-// somewhere, consolidate onto that location; otherwise claim the next
-// truly empty location so different new SKUs don't collide on one spot.
-async function planPutaway(rest, lines) {
-  const uniqueSkus = [...new Set(lines.map((l) => l.sku_code))];
-  const existingBySku = new Map();
-  if (uniqueSkus.length) {
-    const inList = uniqueSkus.map((s) => encodeURIComponent(s)).join(",");
-    const existing = await rest(`sku_stock?select=sku_code,location_code,quantity&sku_code=in.(${inList})&order=quantity.desc`);
-    (existing || []).forEach((r) => { if (!existingBySku.has(r.sku_code)) existingBySku.set(r.sku_code, r.location_code); });
-  }
-  let emptyQueue = [];
-  try {
-    const emptyRows = await rest(`empty_locations?select=location_code&order=location_code&limit=${lines.length + 20}`);
-    emptyQueue = (emptyRows || []).map((r) => r.location_code);
-  } catch { /* falls back to blank, user fills in manually if this errors */ }
-  const usedEmpty = new Set();
-  return lines.map((line) => {
-    let location_code = existingBySku.get(line.sku_code);
-    let isNew = false;
-    if (!location_code) {
-      location_code = emptyQueue.find((l) => !usedEmpty.has(l)) || "";
-      if (location_code) usedEmpty.add(location_code);
-      isNew = true;
-    }
-    return { ...line, location_code, isNew };
-  });
+async function planPutaway(rpc, lines) {
+  // The database does this in one pass, so a 1,000-SKU shipment works (the old
+  // browser version hit URL-length and 1,000-row limits).
+  const res = (await rpc("plan_putaway", { p_lines: lines.map((l) => ({ sku_code: l.sku_code, qty: l.qty })) })) || [];
+  return res.map((r) => ({ sku_code: r.sku_code, qty: r.qty, location_code: r.location_code, isNew: r.is_new, sku_known: r.sku_known }));
 }
 
-function planPickAllocations(rpc, lines) {
-  return Promise.all(lines.map(async (line) => {
-    const locs = (await rpc("get_pick_locations", { p_sku: line.sku_code, p_qty: line.qty_remaining })) || [];
-    let remaining = line.qty_remaining;
-    const allocations = [];
-    for (const l of locs) {
-      if (remaining <= 0) break;
-      const take = Math.min(l.available_qty, remaining);
-      if (take > 0) { allocations.push({ location_code: l.location_code, qty: take }); remaining -= take; }
-    }
-    return { ...line, allocations, shortage: remaining };
-  }));
+async function planPickAllocations(rpc, lines) {
+  // One call for the whole order. Lines for the same SKU are planned one after
+  // another, so they can never be planned from the same units.
+  const res = (await rpc("plan_picks", { p_lines: lines.map((l) => ({ request_id: l.request_id, sku_code: l.sku_code, qty: l.qty_remaining })) })) || [];
+  const byId = new Map(res.map((r) => [r.request_id, r]));
+  return lines.map((line) => {
+    const r = byId.get(line.request_id);
+    return { ...line, allocations: r?.allocations || [], shortage: r ? r.shortage : line.qty_remaining };
+  });
 }
 
 function Replenishment({ rest, rpc }) {
@@ -569,6 +608,8 @@ function Replenishment({ rest, rpc }) {
   const [plan, setPlan] = useState([]);
   const [planLoading, setPlanLoading] = useState(false);
   const [pickMeta, setPickMeta] = useState({ party_name: "" });
+  const [requireScan, setRequireScan] = usePersistentFlag("scanConfirmPick", false);
+  const [confirmedPicks, setConfirmedPicks] = useState(() => new Set());
 
   // Verify scan — scan mode: repeated scans of the same SKU tally a count,
   // matching how your floor staff actually work.
@@ -607,10 +648,8 @@ function Replenishment({ rest, rpc }) {
     if (!orderStoreId || validLines.length === 0) { setError("Pick a store and at least one SKU + quantity line."); return; }
     setError(""); setSuccess("");
     try {
-      const orderRows = await rest("replenishment_orders", { method: "POST", body: JSON.stringify({ store_id: Number(orderStoreId) }), prefer: "return=representation" });
-      const orderId = orderRows[0].id;
-      const records = validLines.map((l) => ({ sku_code: l.sku_code, store_id: Number(orderStoreId), qty_requested: Number(l.qty), order_id: orderId }));
-      await rest("replenishment_requests", { method: "POST", body: JSON.stringify(records), prefer: "return=minimal" });
+      // Order and lines are saved together or not at all; duplicate SKU lines are merged.
+      await rpc("create_replenishment_order", { p_store_id: Number(orderStoreId), p_lines: validLines.map((l) => ({ sku_code: l.sku_code, qty: Number(l.qty) })) });
       setSuccess(`Order created with ${validLines.length} line(s).`);
       setOrderLines([{ sku_code: "", qty: "" }]); setOrderStoreId("");
     } catch (err) { setError(err.message); }
@@ -619,6 +658,7 @@ function Replenishment({ rest, rpc }) {
   const selectOrder = async (order) => {
     setSelectedOrder(order);
     setPlan([]);
+    setConfirmedPicks(new Set());
     setError("");
     setPlanLoading(true);
     try {
@@ -627,8 +667,19 @@ function Replenishment({ rest, rpc }) {
     } catch (err) { setError(err.message); } finally { setPlanLoading(false); }
   };
 
+  const pickItems = plan.flatMap((line) => line.allocations.map((a) => ({ key: `${line.request_id}|${a.location_code}`, sku_code: line.sku_code, location_code: a.location_code, qty: a.qty })));
+
+  const exportPickList = () => {
+    const rows = plan.flatMap((line) => line.allocations.map((a) => ({
+      store: selectedOrder?.storeName || "", order_id: selectedOrder?.orderId ?? "", pick_from: a.location_code, sku_code: line.sku_code, qty: a.qty,
+    }))).sort((x, y) => x.pick_from.localeCompare(y.pick_from, undefined, { numeric: true }) || x.sku_code.localeCompare(y.sku_code));
+    if (rows.length === 0) { setError("Nothing to export - no stock allocated."); return; }
+    downloadCsv(`pick-list-${selectedOrder?.orderId ?? "order"}.csv`, rows);
+  };
+
   const confirmPick = async () => {
     if (!selectedOrder || plan.length === 0) return;
+    if (requireScan && !pickItems.every((it) => confirmedPicks.has(it.key))) { setError("Scan or confirm every line before dispatching."); return; }
     setError(""); setSuccess("");
     try {
       const txns = [];
@@ -645,7 +696,7 @@ function Replenishment({ rest, rpc }) {
       setSuccess(shortLines.length === 0
         ? `Order picked and dispatched — ${txns.length} pick(s) logged, stock updated.`
         : `Picked what was available (${txns.length} pick(s) logged). ${shortLines.length} line(s) still short — those stay open.`);
-      setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" });
+      setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" }); setConfirmedPicks(new Set());
       loadOpenOrders();
     } catch (err) {
       setError(err.message.includes("Over-pick blocked")
@@ -703,7 +754,7 @@ function Replenishment({ rest, rpc }) {
 
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
 
-      {tab === "bulk" && <BulkReplenishRequest rest={rest} stores={stores} onDone={loadOpenOrders} />}
+      {tab === "bulk" && <BulkReplenishRequest rpc={rpc} stores={stores} onDone={loadOpenOrders} />}
 
       {tab === "new" && (
         <form onSubmit={submitOrder} className={`${card} max-w-xl`}>
@@ -730,7 +781,7 @@ function Replenishment({ rest, rpc }) {
 
       {tab === "pick" && (
         <div className="grid grid-cols-2 gap-5">
-          <div className={card}>
+          <div className={`${card} print:hidden`}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900">Open orders</h3>
               <button onClick={loadOpenOrders} className="text-slate-400 hover:text-slate-700"><RefreshCw className="w-4 h-4" /></button>
@@ -771,8 +822,17 @@ function Replenishment({ rest, rpc }) {
                     ))}
                   </tbody>
                 </table>
+                <div className="flex flex-wrap gap-2 mb-3 print:hidden">
+                  <button type="button" onClick={exportPickList} className={btnSecondary}>Download CSV</button>
+                  <button type="button" onClick={() => window.print()} className={btnSecondary}>Print</button>
+                </div>
+                <label className="flex items-center gap-2 text-sm text-slate-700 mb-3 print:hidden">
+                  <input type="checkbox" checked={requireScan} onChange={(e) => { setRequireScan(e.target.checked); setConfirmedPicks(new Set()); }} />
+                  Require scan confirmation (bin, then item) before dispatch
+                </label>
+                {requireScan && pickItems.length > 0 && <ScanConfirm items={pickItems} confirmed={confirmedPicks} setConfirmed={setConfirmedPicks} verb="Pick" />}
                 <Field label="Picked/packed by"><input className={inputCls} value={pickMeta.party_name} onChange={(e) => setPickMeta({ party_name: e.target.value })} /></Field>
-                <button onClick={confirmPick} className={btnPrimary}>Confirm pick & dispatch order</button>
+                <button onClick={confirmPick} disabled={requireScan && !pickItems.every((it) => confirmedPicks.has(it.key))} className={`${btnPrimary} print:hidden`}>Confirm pick & dispatch order</button>
               </>
             )}
           </div>
@@ -803,7 +863,7 @@ function Replenishment({ rest, rpc }) {
   );
 }
 
-function Inbound({ rest }) {
+function Inbound({ rest, rpc, isPrivileged }) {
   const [meta, setMeta] = useState({ party_name: "", txn_type: "purchase" });
   const [lines, setLines] = useState([]);
   const [entryMode, setEntryMode] = useState("scan"); // "scan" | "manual"
@@ -816,6 +876,9 @@ function Inbound({ rest }) {
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [busy, setBusy] = useState(false);
+  const submittingRef = useRef(false);
+  const [requireScan, setRequireScan] = usePersistentFlag("scanConfirmPutaway", false);
+  const [confirmedIn, setConfirmedIn] = useState(() => new Set());
 
   const updateLine = (i, patch) => setLines((ls) => ls.map((l, idx) => (idx === i ? { ...l, ...patch } : l)));
   const addLine = () => setLines((ls) => [...ls, { sku_code: "", qty: "" }]);
@@ -856,7 +919,8 @@ function Inbound({ rest }) {
       for (const row of rows) {
         const sku = String(row[skuKey] ?? "").trim();
         if (!sku) continue;
-        const qty = qtyKey ? Number(row[qtyKey] ?? 1) || 1 : 1;
+        const qty = qtyKey ? parseQty(row[qtyKey]) : 1;
+        if (qty <= 0) continue;
         tally.set(sku, (tally.get(sku) || 0) + qty);
       }
       setLines([...tally.entries()].map(([sku_code, qty]) => ({ sku_code, qty: String(qty) })));
@@ -866,13 +930,21 @@ function Inbound({ rest }) {
   };
 
   const generatePlan = async () => {
-    const validLines = lines.filter((l) => l.sku_code && Number(l.qty) > 0).map((l) => ({ sku_code: l.sku_code, qty: Number(l.qty) }));
-    if (!meta.party_name) { setError("Enter the supplier/vendor name for this shipment."); return; }
+    // Merge repeated SKUs so each SKU gets one line (and one bin).
+    const merged = new Map();
+    lines.forEach((l) => {
+      const code = String(l.sku_code || "").trim();
+      const q = Number(l.qty);
+      if (code && q > 0) merged.set(code, (merged.get(code) || 0) + q);
+    });
+    const validLines = [...merged.entries()].map(([sku_code, qty]) => ({ sku_code, qty }));
+    if (!meta.party_name.trim()) { setError("Enter the supplier/vendor name for this shipment."); return; }
     if (validLines.length === 0) { setError("Scan or add at least one SKU, or upload a packing list."); return; }
     setError(""); setSuccess(""); setPlanLoading(true);
     try {
-      const result = await planPutaway(rest, validLines);
+      const result = await planPutaway(rpc, validLines);
       setPlan(result);
+      setConfirmedIn(new Set());
     } catch (err) {
       setError(err.message);
     } finally {
@@ -880,29 +952,59 @@ function Inbound({ rest }) {
     }
   };
 
-  const updatePlanLocation = (i, location_code) => setPlan((p) => p.map((l, idx) => (idx === i ? { ...l, location_code } : l)));
+  const updatePlanLocation = (i, location_code) => setPlan((p) => p.map((l, idx) => (idx === i ? { ...l, location_code: location_code.trim() } : l)));
+
+  const unknownLines = plan ? plan.filter((l) => !l.sku_known) : [];
+
+  // Unknown SKU codes: a supervisor/admin can add them to the master list in one
+  // click (code only - details can be filled in later); then the plan is rebuilt.
+  const addUnknownToMaster = async () => {
+    setBusy(true); setError("");
+    try {
+      const codes = [...new Set(unknownLines.map((l) => l.sku_code))].map((sku_code) => ({ sku_code }));
+      for (const batch of chunk(codes, 2000)) {
+        await rest("skus?on_conflict=sku_code", { method: "POST", body: JSON.stringify(batch), prefer: "resolution=merge-duplicates,return=minimal" });
+      }
+      const keep = plan.map((l) => ({ sku_code: l.sku_code, qty: l.qty }));
+      const result = await planPutaway(rpc, keep);
+      setPlan(result);
+      setConfirmedIn(new Set());
+      setSuccess(`Added ${codes.length} new SKU code(s) to the master list.`);
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const removeUnknownLines = () => { setPlan((p) => p.filter((l) => l.sku_known)); setConfirmedIn(new Set()); };
+
+  const planItems = plan ? plan.map((l, i) => ({ key: `${i}|${l.sku_code}|${l.location_code}`, sku_code: l.sku_code, location_code: l.location_code, qty: l.qty })) : [];
+
+  const exportPutaway = () => {
+    const rows = [...plan].sort((x, y) => (x.location_code || "").localeCompare(y.location_code || "", undefined, { numeric: true }))
+      .map((l) => ({ supplier: meta.party_name, put_away_at: l.location_code, sku_code: l.sku_code, qty: l.qty, new_bin: l.isNew ? "yes" : "no" }));
+    downloadCsv(`putaway-${meta.party_name.replace(/[^a-z0-9]+/gi, "-") || "shipment"}.csv`, rows);
+  };
 
   const confirmPutaway = async () => {
-    if (!plan) return;
+    if (!plan || submittingRef.current) return;
+    if (unknownLines.length > 0) { setError(`${unknownLines.length} line(s) have SKU codes that aren't in the master list. Add or remove them first.`); return; }
     const missing = plan.filter((l) => !l.location_code);
     if (missing.length > 0) { setError(`${missing.length} line(s) have no assigned location — fill them in manually before confirming (you may be out of empty locations).`); return; }
+    if (requireScan && !planItems.every((it) => confirmedIn.has(it.key))) { setError("Scan or confirm every line before saving."); return; }
+    submittingRef.current = true;
     setBusy(true); setError(""); setSuccess("");
     try {
-      const records = plan.map((l) => ({
-        sku_code: l.sku_code,
-        txn_type: meta.txn_type,
-        party_name: meta.party_name,
-        qty_picked: l.qty,
-        qty_packed: l.qty,
-        qty_put_away: l.qty,
-        destination_location: l.location_code,
-      }));
-      await bulkInsert(rest, "inbound_transactions", records, 500);
-      setSuccess(`Put away ${plan.length} SKU(s) from ${meta.party_name}. Stock updated at every assigned location.`);
-      setPlan(null); setLines([]); setFileName(""); setMeta({ party_name: "", txn_type: "purchase" });
+      // One call: every line is saved together, or none are (no half-received shipments).
+      await rpc("receive_shipment", {
+        p_party: meta.party_name.trim(),
+        p_type: meta.txn_type,
+        p_lines: plan.map((l) => ({ sku_code: l.sku_code, qty: l.qty, location_code: l.location_code })),
+      });
+      const units = plan.reduce((sum, l) => sum + l.qty, 0);
+      setSuccess(`Put away ${plan.length} SKU line(s), ${units} unit(s), from ${meta.party_name}. Stock updated at every assigned location.`);
+      setPlan(null); setLines([]); setFileName(""); setMeta({ party_name: "", txn_type: "purchase" }); setConfirmedIn(new Set());
     } catch (err) {
-      setError(err.message.includes("foreign key") ? "Some SKU codes aren't in the master list yet — add them first (Dashboard or Bulk upload SKUs)." : err.message);
+      setError(err.message);
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   };
@@ -985,7 +1087,18 @@ function Inbound({ rest }) {
       {plan && (
         <div className={`${card} max-w-2xl`}>
           <h3 className="text-sm font-semibold text-slate-900 mb-1">Putaway list — {meta.party_name}</h3>
-          <p className="text-xs text-slate-500 mb-3">Review the assigned locations below (edit any that need correcting), then confirm to log receipt and update stock.</p>
+          <p className="text-xs text-slate-500 mb-3 print:hidden">Review the assigned locations below (edit any that need correcting), then confirm to log receipt and update stock.</p>
+          {unknownLines.length > 0 && (
+            <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 mb-3 print:hidden">
+              <div className="font-medium mb-1">{unknownLines.length} SKU code(s) aren't in the master list: {unknownLines.slice(0, 8).map((l) => l.sku_code).join(", ")}{unknownLines.length > 8 ? ", ..." : ""}</div>
+              <div className="flex flex-wrap gap-2 mt-2">
+                {isPrivileged
+                  ? <button type="button" onClick={addUnknownToMaster} disabled={busy} className={btnSecondary}>Add these to the master list</button>
+                  : <span>Ask a supervisor to add them, or remove those lines.</span>}
+                <button type="button" onClick={removeUnknownLines} className={btnSecondary}>Remove these lines</button>
+              </div>
+            </div>
+          )}
           <table className="w-full text-sm mb-4">
             <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium text-right">Qty</th><th className="py-1 font-medium">Put away at</th></tr></thead>
             <tbody>
@@ -995,15 +1108,25 @@ function Inbound({ rest }) {
                   <td className="py-1 text-right">{l.qty}</td>
                   <td className="py-1">
                     <input className={`${inputCls} font-mono text-xs py-1`} value={l.location_code} onChange={(e) => updatePlanLocation(i, e.target.value)} placeholder={!l.location_code ? "No empty location found — enter one" : ""} />
-                    {l.isNew && <span className="text-xs text-blue-600 ml-1">new bin</span>}
+                    {l.isNew && l.sku_known && <span className="text-xs text-blue-600 ml-1">new bin</span>}
+                    {!l.sku_known && <span className="text-xs text-amber-700 ml-1">unknown SKU</span>}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          <div className="flex gap-2">
-            <button onClick={confirmPutaway} disabled={busy} className={btnPrimary}>{busy ? "Confirming..." : "Confirm putaway"}</button>
-            <button onClick={() => setPlan(null)} className={btnSecondary}>Back to edit</button>
+          <div className="flex flex-wrap gap-2 mb-3 print:hidden">
+            <button type="button" onClick={exportPutaway} className={btnSecondary}>Download CSV</button>
+            <button type="button" onClick={() => window.print()} className={btnSecondary}>Print</button>
+          </div>
+          <label className="flex items-center gap-2 text-sm text-slate-700 mb-3 print:hidden">
+            <input type="checkbox" checked={requireScan} onChange={(e) => { setRequireScan(e.target.checked); setConfirmedIn(new Set()); }} />
+            Require scan confirmation (bin, then item) before saving
+          </label>
+          {requireScan && planItems.length > 0 && <ScanConfirm items={planItems} confirmed={confirmedIn} setConfirmed={setConfirmedIn} verb="Put away" />}
+          <div className="flex gap-2 print:hidden">
+            <button onClick={confirmPutaway} disabled={busy || unknownLines.length > 0 || (requireScan && !planItems.every((it) => confirmedIn.has(it.key)))} className={btnPrimary}>{busy ? "Confirming..." : "Confirm putaway"}</button>
+            <button onClick={() => { setPlan(null); setConfirmedIn(new Set()); }} className={btnSecondary}>Back to edit</button>
           </div>
         </div>
       )}
@@ -1146,13 +1269,13 @@ function Ledger({ rest }) {
             {rows.map((r) => (
               <tr key={`${r.txn_kind}-${r.id}`} className="border-b border-slate-100 last:border-0">
                 <td className="py-1.5">
-                  <span className={`text-xs px-1.5 py-0.5 rounded ${r.txn_kind === "inbound" ? "bg-emerald-50 text-emerald-700" : "bg-blue-50 text-blue-700"}`}>{r.txn_kind}</span>
+                  <span className={`text-xs px-1.5 py-0.5 rounded ${r.txn_kind === "inbound" ? "bg-emerald-50 text-emerald-700" : r.txn_kind === "adjustment" ? "bg-amber-50 text-amber-700" : "bg-blue-50 text-blue-700"}`}>{r.txn_kind === "inbound" && r.txn_type ? `in: ${r.txn_type}` : r.txn_kind}</span>
                 </td>
                 <td className="py-1.5 font-mono">{r.sku_code}</td>
                 <td className="py-1.5 text-slate-500 text-xs">{r.txn_date}</td>
                 <td className="py-1.5">{r.party_name}</td>
                 <td className="py-1.5 font-mono text-xs">{r.location}</td>
-                <td className="py-1.5 text-right">{r.quantity}</td>
+                <td className={`py-1.5 text-right font-medium ${r.txn_kind === "replenishment" ? "text-red-600" : r.quantity < 0 ? "text-red-600" : "text-emerald-700"}`}>{r.txn_kind === "replenishment" ? `-${r.quantity}` : r.quantity > 0 && r.txn_kind === "adjustment" ? `+${r.quantity}` : r.quantity}</td>
               </tr>
             ))}
           </tbody>
@@ -1205,15 +1328,14 @@ function Summary({ rest, rpc }) {
     if (entries.length === 0) { setError("Scan at least one unit first."); return; }
     setBusy(true); setError(""); setSuccess("");
     try {
-      for (const [sku_code, counted_qty] of entries) {
-        await rpc("record_daily_count", { p_sku: sku_code, p_counted_qty: counted_qty });
-      }
+      // One call for the whole session: every SKU's count is saved together, or none.
+      await rpc("record_daily_counts", { p_counts: entries.map(([sku_code, qty]) => ({ sku_code, qty })) });
       setSuccess(`Logged counts for ${entries.length} unique SKU(s).`);
       setTally({});
       setPage(0);
       load();
     } catch (err) {
-      setError(err.message.includes("does not exist") ? "Run schema_patch_2.sql in Supabase first to enable daily counts." : err.message);
+      setError(err.message.includes("does not exist") ? "Run schema_patch_9.sql in Supabase first to enable daily counts." : err.message);
     } finally {
       setBusy(false);
     }
@@ -1299,7 +1421,7 @@ function parseInventoryRows(rows) {
   const tally = new Map(); // key `${sku}|${location}` -> summed quantity
 
   const bump = (sku, location, qty) => {
-    if (!sku || !location) return;
+    if (!sku || !location || !(qty > 0)) return;
     const key = `${sku}|${location}`;
     tally.set(key, (tally.get(key) || 0) + qty);
   };
@@ -1322,7 +1444,7 @@ function parseInventoryRows(rows) {
       const sku = String(row[skuKey] ?? "").trim();
       const loc = String(row[locKey] ?? "").trim();
       if (!sku || !loc) continue;
-      bump(sku, loc, Number(row[qtyKey] ?? 1) || 1);
+      bump(sku, loc, parseQty(row[qtyKey]));
     }
   }
 
@@ -1332,18 +1454,60 @@ function parseInventoryRows(rows) {
   });
 }
 
-function BulkUpload({ rest }) {
+function BulkUpload({ rpc, isAdmin }) {
   const [fileName, setFileName] = useState("");
   const [parsed, setParsed] = useState([]);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [progress, setProgress] = useState(null); // {phase, done, total}
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState("new_only"); // "new_only" | "overwrite"
+  const [createLocs, setCreateLocs] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [confirmText, setConfirmText] = useState("");
+  const BATCH = 5000;
+
+  // Batches never split one SKU across two calls, so per-batch counts add up exactly.
+  const makeBatches = (rows) => {
+    const sorted = [...rows].sort((x, y) => (x.sku_code < y.sku_code ? -1 : x.sku_code > y.sku_code ? 1 : 0));
+    const batches = [];
+    let cur = [];
+    for (const r of sorted) {
+      if (cur.length >= BATCH && r.sku_code !== cur[cur.length - 1].sku_code) { batches.push(cur); cur = []; }
+      cur.push(r);
+    }
+    if (cur.length) batches.push(cur);
+    return batches;
+  };
+
+  const runPreview = async (rows) => {
+    setChecking(true); setPreview(null); setError("");
+    try {
+      const batches = makeBatches(rows);
+      const totals = { rows: 0, ignored_zero: 0, new_skus: 0, new_stock_rows: 0, unchanged_rows: 0, would_change_rows: 0, missing_location_rows: 0 };
+      const missing = new Set();
+      setProgress({ phase: "Checking the file against your current stock", done: 0, total: rows.length });
+      let done = 0;
+      for (const batch of batches) {
+        const r = await rpc("stock_import_preview", { p_rows: batch });
+        Object.keys(totals).forEach((k) => { totals[k] += Number(r?.[k] || 0); });
+        (r?.missing_locations || []).forEach((c) => missing.add(c));
+        done += batch.length;
+        setProgress({ phase: "Checking the file against your current stock", done, total: rows.length });
+      }
+      setPreview({ ...totals, missing: [...missing] });
+    } catch (err) {
+      setError(err.message.includes("does not exist") ? "Run schema_patch_9.sql in Supabase first." : err.message);
+    } finally {
+      setChecking(false); setProgress(null);
+    }
+  };
 
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError(""); setSuccess(""); setParsed([]);
+    setError(""); setSuccess(""); setParsed([]); setPreview(null); setConfirmText("");
     setFileName(file.name);
     try {
       const buf = await file.arrayBuffer();
@@ -1356,48 +1520,41 @@ function BulkUpload({ rest }) {
       if (headerRowIdx === -1) headerRowIdx = 0;
       const rows = XLSX.utils.sheet_to_json(sheet, { range: headerRowIdx, defval: null });
       const result = parseInventoryRows(rows);
-      if (result.length === 0) setError("Couldn't find recognizable columns. Expected 'SKU CODE' + 'COMBINED LOCATIONS', or 'sku_code' + 'location_code' (+ optional 'quantity').");
+      if (result.length === 0) { setError("Couldn't find recognizable columns. Expected 'SKU CODE' + 'COMBINED LOCATIONS', or 'sku_code' + 'location_code' (+ optional 'quantity')."); return; }
       setParsed(result);
+      runPreview(result);
     } catch (err) {
       setError("Couldn't read that file: " + err.message);
     }
   };
 
-  // Sends one array of objects per request with an upsert Prefer header —
-  // this is a real bulk insert (one round trip per batch), not one call per row.
-  const bulkUpsert = async (table, records, onConflict, batchSize) => {
-    for (let i = 0; i < records.length; i += batchSize) {
-      const batch = records.slice(i, i + batchSize);
-      await rest(`${table}?on_conflict=${onConflict}`, {
-        method: "POST",
-        body: JSON.stringify(batch),
-        prefer: "resolution=merge-duplicates,return=minimal",
-      });
-      setProgress((p) => ({ ...p, done: Math.min(i + batchSize, records.length) }));
-    }
-  };
+  const needsTypedConfirm = mode === "overwrite" && (preview?.would_change_rows || 0) > 0;
+  const confirmOk = !needsTypedConfirm || confirmText.trim() === "OVERWRITE";
 
   const runImport = async () => {
+    if (!preview || !confirmOk) return;
     setBusy(true); setError(""); setSuccess("");
+    const batches = makeBatches(parsed);
+    const sum = { inserted: 0, updated: 0, skipped_existing: 0, rejected_unknown_location: 0 };
+    let done = 0;
     try {
-      const uniqueSkuList = [...new Set(parsed.map((r) => r.sku_code))].map((sku_code) => ({ sku_code }));
-      const uniqueLocList = [...new Set(parsed.map((r) => r.location_code))].map((location_code) => ({ location_code }));
-
-      setProgress({ phase: `Uploading ${uniqueSkuList.length} unique SKUs`, done: 0, total: uniqueSkuList.length });
-      await bulkUpsert("skus", uniqueSkuList, "sku_code", 2000);
-
-      setProgress({ phase: `Uploading ${uniqueLocList.length} unique locations`, done: 0, total: uniqueLocList.length });
-      await bulkUpsert("locations", uniqueLocList, "location_code", 2000);
-
-      setProgress({ phase: `Uploading ${parsed.length} stock levels`, done: 0, total: parsed.length });
-      await bulkUpsert("sku_stock", parsed, "sku_code,location_code", 1000);
-
-      setSuccess(`Imported ${uniqueSkuList.length} SKUs across ${parsed.length} SKU/location rows.`);
-      setParsed([]); setFileName(""); setProgress(null);
+      setProgress({ phase: `Importing ${parsed.length} stock rows`, done: 0, total: parsed.length });
+      for (const batch of batches) {
+        const r = await rpc("apply_stock_import", { p_rows: batch, p_mode: mode, p_create_locations: createLocs });
+        Object.keys(sum).forEach((k) => { sum[k] += Number(r?.[k] || 0); });
+        done += batch.length;
+        setProgress({ phase: `Importing ${parsed.length} stock rows`, done, total: parsed.length });
+      }
+      const parts = [`${sum.inserted} new stock row(s) added`];
+      if (sum.updated) parts.push(`${sum.updated} changed to match the file`);
+      if (sum.skipped_existing) parts.push(`${sum.skipped_existing} existing row(s) left alone (different quantity)`);
+      if (sum.rejected_unknown_location) parts.push(`${sum.rejected_unknown_location} row(s) skipped because their location doesn't exist`);
+      setSuccess("Import finished: " + parts.join(", ") + ". Every change is in the Ledger.");
+      setParsed([]); setFileName(""); setPreview(null); setConfirmText("");
     } catch (err) {
-      setError(err.message);
+      setError(`${err.message} - ${done} of ${parsed.length} rows were already saved before this stopped. It is safe to upload the same file again; saved rows won't be repeated.`);
     } finally {
-      setBusy(false);
+      setBusy(false); setProgress(null);
     }
   };
 
@@ -1405,31 +1562,77 @@ function BulkUpload({ rest }) {
 
   return (
     <div>
-      <h2 className="text-base font-semibold text-slate-900 mb-4">Bulk upload SKUs</h2>
+      <h2 className="text-base font-semibold text-slate-900 mb-4">Bulk upload SKUs and stock</h2>
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
-      <div className={`${card} max-w-lg`}>
+      <div className={`${card} max-w-xl`}>
         <p className="text-xs text-slate-500 mb-3">
-          Upload your SKU Master List export (.xlsx or .csv) directly — the "COMBINED LOCATIONS" column is understood automatically.
-          Built for large files (150,000+ SKUs) using real batch inserts, not one row at a time.
-          Existing SKUs are updated; new ones are created. Safe to re-run any time to sync your latest count.
+          Upload your SKU Master List export (.xlsx or .csv). The "COMBINED LOCATIONS" column is understood automatically, and
+          so is a flat file with sku_code, location_code and quantity. The file is checked against your live stock before anything is saved.
         </p>
+
+        <div className="mb-3 space-y-2">
+          <label className="flex items-start gap-2 text-sm text-slate-800">
+            <input type="radio" name="importmode" className="mt-1" checked={mode === "new_only"} onChange={() => setMode("new_only")} />
+            <span><strong>Add new rows only</strong> (safe). Existing stock is never changed. Use this for the first load and for adding new SKUs.</span>
+          </label>
+          <label className={`flex items-start gap-2 text-sm ${isAdmin ? "text-slate-800" : "text-slate-400"}`}>
+            <input type="radio" name="importmode" className="mt-1" disabled={!isAdmin} checked={mode === "overwrite"} onChange={() => setMode("overwrite")} />
+            <span><strong>Overwrite existing quantities</strong> (admin only). Sets stock to what the file says and logs every change. Stock not in the file is left alone.</span>
+          </label>
+          <label className="flex items-start gap-2 text-xs text-slate-600 pt-1">
+            <input type="checkbox" className="mt-0.5" checked={createLocs} onChange={(e) => setCreateLocs(e.target.checked)} />
+            <span>Also create locations that don't exist yet. Leave this off unless you are sure, because a typo in a location code would create a junk bin.</span>
+          </label>
+        </div>
+
         <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="text-sm mb-4" />
+
         {parsed.length > 0 && (
-          <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-sm mb-4">
+          <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-sm mb-3">
             Found <strong>{uniqueSkus}</strong> unique SKUs across <strong>{parsed.length}</strong> SKU/location rows in {fileName}.
           </div>
         )}
+
+        {preview && (
+          <div className="border border-slate-200 rounded-md px-3 py-2 text-sm mb-3 space-y-1">
+            <div className="font-medium text-slate-900">What this upload will do</div>
+            <div>New SKUs: <strong>{preview.new_skus}</strong></div>
+            <div>New stock rows: <strong>{preview.new_stock_rows}</strong></div>
+            <div>Already in the system with the same quantity: <strong>{preview.unchanged_rows}</strong></div>
+            <div className={preview.would_change_rows > 0 ? "text-amber-700" : ""}>
+              Already in the system with a different quantity: <strong>{preview.would_change_rows}</strong>
+              {preview.would_change_rows > 0 && (mode === "new_only" ? " - these will be left alone." : " - these WILL be changed to match the file.")}
+            </div>
+            {preview.ignored_zero > 0 && <div className="text-slate-500">Rows with quantity 0 ignored: {preview.ignored_zero}</div>}
+            {preview.missing_location_rows > 0 && (
+              <div className="text-red-700 text-xs pt-1">
+                {preview.missing_location_rows} row(s) point at locations that don't exist{createLocs ? " and will be created" : " and will be skipped"}:{" "}
+                <span className="font-mono">{preview.missing.slice(0, 12).join(", ")}{preview.missing.length > 12 ? ", ..." : ""}</span>
+                {!createLocs && <div>Add those under Locations first, or tick "create locations" above.</div>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {needsTypedConfirm && (
+          <div className="mb-3">
+            <span className="block text-xs font-medium text-red-700 mb-1">Type OVERWRITE to confirm changing {preview.would_change_rows} existing stock row(s)</span>
+            <input className={inputCls} value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder="OVERWRITE" />
+          </div>
+        )}
+
         {progress && (
           <div className="mb-4">
             <div className="text-xs text-slate-600 mb-1">{progress.phase}</div>
             <div className="w-full bg-slate-200 rounded-full h-2 mb-1">
-              <div className="bg-blue-700 h-2 rounded-full transition-all" style={{ width: `${(progress.done / progress.total) * 100}%` }} />
+              <div className="bg-blue-700 h-2 rounded-full transition-all" style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} />
             </div>
             <div className="text-xs text-slate-500">{progress.done} / {progress.total}</div>
           </div>
         )}
-        <button disabled={parsed.length === 0 || busy} onClick={runImport} className={btnPrimary}>
-          {busy ? "Importing..." : `Import ${parsed.length || ""} rows`}
+
+        <button disabled={!preview || busy || checking || !confirmOk} onClick={runImport} className={btnPrimary}>
+          {busy ? "Importing..." : checking ? "Checking file..." : `Import ${parsed.length || ""} rows`}
         </button>
       </div>
     </div>
@@ -1663,6 +1866,173 @@ function ManageLocations({ rest, rpc }) {
   );
 }
 
+function Reports({ rpc, isAdmin }) {
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
+  const [tab, setTab] = useState("period");
+  const [from, setFrom] = useState(today.slice(0, 8) + "01");
+  const [to, setTo] = useState(today);
+  const [skuFilter, setSkuFilter] = useState("");
+  const [rows, setRows] = useState([]);
+  const [page, setPage] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [checkRows, setCheckRows] = useState(null);
+  const [checking, setChecking] = useState(false);
+  const [confirmText, setConfirmText] = useState("");
+  const REPORT_PAGE = 50;
+
+  const loadReport = useCallback(async () => {
+    if (!from || !to || from > to) { setError("Pick a valid date range (from must not be after to)."); return; }
+    setLoading(true); setError("");
+    try {
+      const data = (await rpc("period_report", { p_from: from, p_to: to, p_sku: skuFilter.trim() || null, p_limit: REPORT_PAGE + 1, p_offset: page * REPORT_PAGE })) || [];
+      setHasMore(data.length > REPORT_PAGE);
+      setRows(data.slice(0, REPORT_PAGE));
+    } catch (err) {
+      setError(err.message.includes("does not exist") ? "Run schema_patch_9.sql in Supabase first." : err.message);
+    } finally { setLoading(false); }
+  }, [rpc, from, to, skuFilter, page]);
+
+  useEffect(() => { if (tab === "period") loadReport(); }, [tab, loadReport]);
+  useEffect(() => { setPage(0); }, [from, to, skuFilter]);
+
+  const exportReport = async () => {
+    setError("");
+    try {
+      const all = [];
+      const PAGES = 20;
+      let truncated = false;
+      for (let p = 0; p < PAGES; p++) {
+        const data = (await rpc("period_report", { p_from: from, p_to: to, p_sku: skuFilter.trim() || null, p_limit: 1000, p_offset: p * 1000 })) || [];
+        all.push(...data);
+        if (data.length < 1000) break;
+        if (p === PAGES - 1) truncated = true;
+      }
+      if (all.length === 0) { setError("No activity in that range to export."); return; }
+      downloadCsv(`stock-movement-${from}-to-${to}.csv`, all.map((r) => ({ sku_code: r.sku_code, opening: r.opening, received: r.received, returns: r.returned, dispatched: r.dispatched, adjusted: r.adjusted, closing: r.closing })));
+      if (truncated) setSuccess("Exported the first 20,000 SKUs. Narrow the date range or filter by SKU for the rest.");
+    } catch (err) { setError(err.message); }
+  };
+
+  const runCheck = async () => {
+    setChecking(true); setError(""); setSuccess(""); setConfirmText("");
+    try {
+      setCheckRows((await rpc("ledger_check", { p_limit: 500 })) || []);
+    } catch (err) {
+      setError(err.message.includes("does not exist") ? "Run schema_patch_9.sql in Supabase first." : err.message);
+    } finally { setChecking(false); }
+  };
+
+  const baseline = async () => {
+    setChecking(true); setError("");
+    try {
+      const n = await rpc("ledger_baseline", {});
+      setSuccess(`Baseline recorded for ${n} stock row(s). The ledger now adds up to your current stock.`);
+      setConfirmText("");
+      setCheckRows((await rpc("ledger_check", { p_limit: 500 })) || []);
+    } catch (err) { setError(err.message); } finally { setChecking(false); }
+  };
+
+  const tabBtn = (id, label) => (
+    <button onClick={() => setTab(id)} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+  );
+
+  return (
+    <div>
+      <h2 className="text-base font-semibold text-slate-900 mb-4">Reports</h2>
+      <div className="flex gap-1 mb-4 print:hidden">{tabBtn("period", "Stock movement")}{tabBtn("check", "Ledger check")}</div>
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {tab === "period" && (
+        <div>
+          <div className={`${card} mb-4 print:hidden`}>
+            <p className="text-xs text-slate-500 mb-3">Opening, received, returns, dispatched, adjustments and closing for every SKU with activity in the range, calculated from the transaction history.</p>
+            <div className="grid grid-cols-3 gap-3">
+              <Field label="From"><input type="date" className={inputCls} value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
+              <Field label="To"><input type="date" className={inputCls} value={to} onChange={(e) => setTo(e.target.value)} /></Field>
+              <Field label="SKU contains"><input className={inputCls} value={skuFilter} onChange={(e) => setSkuFilter(e.target.value)} placeholder="optional" /></Field>
+            </div>
+            <div className="flex gap-2 mt-3">
+              <button onClick={exportReport} className={btnSecondary}>Download CSV</button>
+              <button onClick={() => window.print()} className={btnSecondary}>Print</button>
+            </div>
+          </div>
+          <div className={card}>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-slate-500 border-b border-slate-200">
+                  <th className="py-1.5 font-medium">SKU</th>
+                  <th className="py-1.5 font-medium text-right">Opening</th>
+                  <th className="py-1.5 font-medium text-right">Received</th>
+                  <th className="py-1.5 font-medium text-right">Returns</th>
+                  <th className="py-1.5 font-medium text-right">Dispatched</th>
+                  <th className="py-1.5 font-medium text-right">Adjusted</th>
+                  <th className="py-1.5 font-medium text-right">Closing</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading && <tr><td colSpan={7} className="py-3 text-slate-400">Loading...</td></tr>}
+                {!loading && rows.length === 0 && <tr><td colSpan={7} className="py-3 text-slate-400">No activity in this range.</td></tr>}
+                {rows.map((r) => (
+                  <tr key={r.sku_code} className="border-b border-slate-100 last:border-0">
+                    <td className="py-1.5 font-mono">{r.sku_code}</td>
+                    <td className="py-1.5 text-right">{r.opening}</td>
+                    <td className="py-1.5 text-right text-emerald-700">{r.received}</td>
+                    <td className="py-1.5 text-right text-emerald-700">{r.returned}</td>
+                    <td className="py-1.5 text-right text-red-600">{r.dispatched}</td>
+                    <td className="py-1.5 text-right">{r.adjusted}</td>
+                    <td className="py-1.5 text-right font-medium">{r.closing}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <Pager page={page} setPage={setPage} hasMore={hasMore} />
+          </div>
+        </div>
+      )}
+
+      {tab === "check" && (
+        <div className={`${card} max-w-3xl`}>
+          <p className="text-xs text-slate-500 mb-3">
+            Compares what the transaction history adds up to against the stock actually recorded, for every SKU and location.
+            A row here means stock changed without a record - for example stock loaded before the history was complete.
+          </p>
+          <button onClick={runCheck} disabled={checking} className={`${btnPrimary} mb-4`}>{checking ? "Checking..." : "Run check"}</button>
+          {checkRows && checkRows.length === 0 && <div className="text-sm text-emerald-700">Everything adds up. No mismatches.</div>}
+          {checkRows && checkRows.length > 0 && (
+            <>
+              <div className="text-sm text-amber-700 mb-2">{checkRows.length >= 500 ? "500+" : checkRows.length} mismatch(es){checkRows.length >= 500 ? " (showing the first 500)" : ""}.</div>
+              <table className="w-full text-sm mb-4">
+                <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium">Location</th><th className="py-1 font-medium text-right">History says</th><th className="py-1 font-medium text-right">Stock shows</th><th className="py-1 font-medium text-right">Difference</th></tr></thead>
+                <tbody>
+                  {checkRows.slice(0, 100).map((r) => (
+                    <tr key={`${r.sku_code}|${r.location_code}`} className="border-b border-slate-100 last:border-0">
+                      <td className="py-1 font-mono">{r.sku_code}</td><td className="py-1 font-mono text-xs">{r.location_code}</td>
+                      <td className="py-1 text-right">{r.ledger_qty}</td><td className="py-1 text-right">{r.stock_qty}</td>
+                      <td className={`py-1 text-right font-medium ${r.diff < 0 ? "text-red-600" : "text-amber-700"}`}>{r.diff}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {checkRows.length > 100 && <div className="text-xs text-slate-500 mb-3">Showing the first 100 of the list.</div>}
+              {isAdmin ? (
+                <div className="border border-slate-200 rounded-md p-3">
+                  <div className="text-sm font-medium text-slate-900 mb-1">Accept current stock as the starting point</div>
+                  <p className="text-xs text-slate-500 mb-2">Writes one "ledger baseline" adjustment for every mismatch (including any beyond the list above) so the history matches stock from now on. Review the list first - this hides the differences rather than explaining them.</p>
+                  <input className={`${inputCls} mb-2`} value={confirmText} onChange={(e) => setConfirmText(e.target.value)} placeholder="Type BASELINE to confirm" />
+                  <button onClick={baseline} disabled={checking || confirmText.trim() !== "BASELINE"} className={btnPrimary}>Record baseline</button>
+                </div>
+              ) : <div className="text-xs text-slate-500">Only an admin can record a baseline.</div>}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TeamAdmin({ rest }) {
   const [rows, setRows] = useState([]);
   const [error, setError] = useState("");
@@ -1780,6 +2150,7 @@ export default function App() {
     { id: "inbound", label: "Inbound", icon: ArrowDownToLine },
     { id: "ledger", label: "Ledger", icon: ListTree },
     { id: "summary", label: "Summary", icon: ClipboardCheck },
+    { id: "reports", label: "Reports", icon: BarChart3 },
     ...(isPrivileged ? [{ id: "bulk", label: "Bulk upload", icon: UploadCloud }] : []),
     ...(isPrivileged ? [{ id: "locations", label: "Locations", icon: MapPin }] : []),
     ...(isAdmin ? [{ id: "team", label: "Team", icon: ScanLine }] : []),
@@ -1787,7 +2158,7 @@ export default function App() {
 
   return (
     <div className="min-h-[600px] bg-slate-50 flex">
-      <div className="w-52 bg-white border-r border-slate-200 flex flex-col shrink-0">
+      <div className="w-52 bg-white border-r border-slate-200 flex flex-col shrink-0 print:hidden">
         <div className="flex items-center gap-2 px-4 py-4 border-b border-slate-200">
           <Package className="w-5 h-5 text-blue-700" />
           <span className="font-semibold text-slate-900 text-sm">Inventory</span>
@@ -1812,10 +2183,11 @@ export default function App() {
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} />}
-        {page === "inbound" && <Inbound rest={rest} />}
+        {page === "inbound" && <Inbound rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "ledger" && <Ledger rest={rest} />}
         {page === "summary" && <Summary rest={rest} rpc={rpc} />}
-        {page === "bulk" && isPrivileged && <BulkUpload rest={rest} />}
+        {page === "reports" && <Reports rpc={rpc} isAdmin={isAdmin} />}
+        {page === "bulk" && isPrivileged && <BulkUpload rpc={rpc} isAdmin={isAdmin} />}
         {page === "locations" && isPrivileged && <ManageLocations rest={rest} rpc={rpc} />}
         {page === "team" && isAdmin && <TeamAdmin rest={rest} />}
         </ErrorBoundary>
