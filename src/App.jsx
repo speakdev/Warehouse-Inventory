@@ -487,9 +487,9 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
     try {
       const rows = await readSheetRows(file);
       if (!rows.length) { setError("That file has no rows."); return; }
-      const skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku"]);
-      const qtyKey = findColumn(rows[0], ["quantity", "qty", "qty_requested", "qty requested"]);
-      const storeKey = findColumn(rows[0], ["store", "store_name", "store name", "destination"]);
+      const skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku", "barcode", "bar code", "item code", "ean", "upc"]);
+      const qtyKey = findColumn(rows[0], ["quantity", "qty", "qty_requested", "qty requested", "units"]);
+      const storeKey = findColumn(rows[0], ["store", "store_name", "store name", "destination", "shop", "branch"]);
       if (!skuKey || !storeKey) {
         setError("Expected columns for SKU code and store (quantity is optional — repeated SKU rows are counted automatically). Found: " + Object.keys(rows[0]).join(", "));
         return;
@@ -593,7 +593,7 @@ async function planPickAllocations(rpc, lines) {
   });
 }
 
-function Replenishment({ rest, rpc }) {
+function Replenishment({ rest, rpc, isPrivileged }) {
   const [tab, setTab] = useState("new");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -675,6 +675,27 @@ function Replenishment({ rest, rpc }) {
     }))).sort((x, y) => x.pick_from.localeCompare(y.pick_from, undefined, { numeric: true }) || x.sku_code.localeCompare(y.sku_code));
     if (rows.length === 0) { setError("Nothing to export - no stock allocated."); return; }
     downloadCsv(`pick-list-${selectedOrder?.orderId ?? "order"}.csv`, rows);
+  };
+
+  // Cancels an order that has had nothing picked. Stock is never touched, and a
+  // permanent log entry (who, when, which lines, why) is kept.
+  const cancelOrder = async () => {
+    if (!selectedOrder) return;
+    const count = selectedOrder.lines.length;
+    const label = `${selectedOrder.storeName || "this order"} (${count} item${count > 1 ? "s" : ""})`;
+    if (!window.confirm(`Cancel ${label}?\n\nNothing has been picked, so stock is not affected. The order will disappear from the list. This cannot be undone, but a log entry is kept.`)) return;
+    const reason = window.prompt("Reason for cancelling (optional):", "");
+    if (reason === null) return;
+    setError(""); setSuccess("");
+    try {
+      await rpc("cancel_replenishment_lines", { p_request_ids: selectedOrder.lines.map((l) => l.request_id), p_reason: reason });
+      setSuccess(`Cancelled ${label}. Stock was not affected.`);
+      setSelectedOrder(null); setPlan([]); setConfirmedPicks(new Set());
+      loadOpenOrders();
+    } catch (err) {
+      setError(err.message.includes("does not exist") && err.message.includes("function") ? "Run schema_patch_10.sql in Supabase first." : err.message);
+      loadOpenOrders();
+    }
   };
 
   const confirmPick = async () => {
@@ -798,7 +819,10 @@ function Replenishment({ rest, rpc }) {
           </div>
 
           <div className={card}>
-            <h3 className="text-sm font-semibold text-slate-900 mb-3">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-slate-900">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
+              {selectedOrder && isPrivileged && <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800 print:hidden">Cancel order</button>}
+            </div>
             {!selectedOrder && <div className="text-sm text-slate-400">Select an order to auto-generate its pick list.</div>}
             {selectedOrder && planLoading && <div className="text-sm text-slate-400">Finding pick locations...</div>}
             {selectedOrder && !planLoading && (
@@ -907,7 +931,7 @@ function Inbound({ rest, rpc, isPrivileged }) {
     try {
       const rows = await readSheetRows(file);
       if (!rows.length) { setError("That file has no rows."); return; }
-      const skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku"]);
+      const skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku", "barcode", "bar code", "item code", "ean", "upc"]);
       const qtyKey = findColumn(rows[0], ["quantity", "qty", "qty_put_away", "put away", "put_away"]);
       if (!skuKey) {
         setError("Expected a column for SKU code (quantity is optional — repeated SKU rows, like a raw scan list, are counted automatically). Found: " + Object.keys(rows[0]).join(", "));
@@ -1436,7 +1460,7 @@ function parseInventoryRows(rows) {
   } else {
     // flat format - find columns case-insensitively
     const findKey = (target) => Object.keys(rows[0]).find((k) => k.trim().toLowerCase() === target);
-    const skuKey = findKey("sku_code") || findKey("sku code");
+    const skuKey = findKey("sku_code") || findKey("sku code") || findKey("barcode") || findKey("sku");
     const locKey = findKey("location_code") || findKey("location");
     const qtyKey = findKey("quantity") || findKey("qty");
     if (!skuKey || !locKey) return [];
@@ -2182,7 +2206,7 @@ export default function App() {
         <ErrorBoundary key={page}>
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
-        {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} />}
+        {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "inbound" && <Inbound rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "ledger" && <Ledger rest={rest} />}
         {page === "summary" && <Summary rest={rest} rpc={rpc} />}
