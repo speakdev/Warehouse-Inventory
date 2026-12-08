@@ -91,3 +91,26 @@ export function chunk(arr, size) {
   for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
   return out;
 }
+
+// Walking order for pick lists. Rack locations look like R3L2S5-B1 (rack, level,
+// section, bin). A picker walks rack by rack and, within a rack, section by
+// section, picking every level at a section before moving on. Anything that is
+// not a rack code (boxes, pallets like ARX-B12) is listed after the racks,
+// in natural order.
+export function locationSortKey(code) {
+  const c = String(code ?? "").trim();
+  const m = /^R(\d+)L(\d+)S(\d+)(?:-B(\d+))?$/i.exec(c);
+  if (m) return { group: 0, nums: [Number(m[1]), Number(m[3]), Number(m[2]), Number(m[4] || 0)], text: c };
+  return { group: c ? 1 : 2, nums: [], text: c };
+}
+
+export function compareLocations(a, b) {
+  const ka = locationSortKey(a);
+  const kb = locationSortKey(b);
+  if (ka.group !== kb.group) return ka.group - kb.group;
+  if (ka.group === 0) {
+    for (let i = 0; i < 4; i++) if (ka.nums[i] !== kb.nums[i]) return ka.nums[i] - kb.nums[i];
+    return 0;
+  }
+  return ka.text.localeCompare(kb.text, undefined, { numeric: true });
+}
