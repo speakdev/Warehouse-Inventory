@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import { LogOut, Search, Plus, Package, ArrowDownToLine, ClipboardList, LayoutDashboard, ScanLine, RefreshCw, AlertCircle, CheckCircle2, ListTree, UploadCloud, ClipboardCheck, ChevronLeft, ChevronRight, Trash2, Pencil, MapPin, BarChart3 } from "lucide-react";
+import { LogOut, Search, Plus, Package, ArrowDownToLine, ClipboardList, LayoutDashboard, ScanLine, RefreshCw, AlertCircle, CheckCircle2, ListTree, UploadCloud, ClipboardCheck, ChevronLeft, ChevronRight, Trash2, Pencil, MapPin, BarChart3, Home as HomeIcon, ArrowLeftRight, ListChecks, History } from "lucide-react";
 import * as XLSX from "xlsx";
-import { parseQty, applyScan, downloadCsv, chunk } from "./scanLogic.js";
+import { parseQty, applyScan, downloadCsv, chunk, compareLocations } from "./scanLogic.js";
 
 const SUPABASE_URL = "https://zaakpcdkxdvpfribryvt.supabase.co";
 const ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InphYWtwY2RreGR2cGZyaWJyeXZ0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODgxODMxMTIsImV4cCI6MjEwMzc1OTExMn0.vwxS6XgPwAu_IhnMeiF_a7XaLhsR5md_qM4jAKMIMxY";
@@ -216,7 +216,7 @@ function ScanConfirm({ items, confirmed, setConfirmed, verb = "Confirm" }) {
     setConfirmed(next);
   };
 
-  const sorted = [...items].sort((a, b) => (a.location_code || "").localeCompare(b.location_code || "", undefined, { numeric: true }) || a.sku_code.localeCompare(b.sku_code));
+  const sorted = [...items].sort((a, b) => compareLocations(a.location_code, b.location_code) || a.sku_code.localeCompare(b.sku_code));
   const done = items.filter((it) => confirmed.has(it.key)).length;
   const tone = msg?.type === "error" ? "text-red-600" : msg?.type === "warn" ? "text-amber-700" : "text-emerald-700";
 
@@ -371,6 +371,7 @@ function Dashboard({ rest, rpc, isPrivileged }) {
             <div>
               <div className="text-lg font-semibold text-slate-900">{sku.sku_code}</div>
               <div className="text-sm text-slate-500">{[sku.style_code, sku.category, sku.color, sku.size].filter(Boolean).join(" · ")}</div>
+              {isPrivileged && <ReorderLevel rest={rest} rpc={rpc} skuCode={sku.sku_code} />}
             </div>
             <div className="flex items-start gap-4">
               <div className="text-right">
@@ -593,6 +594,55 @@ async function planPickAllocations(rpc, lines) {
   });
 }
 
+function DeliveryNote({ note }) {
+  const when = note.last_dispatch ? new Date(note.last_dispatch).toLocaleDateString("en-GB", { timeZone: "Africa/Lagos" }) : "";
+  const lines = note.lines || [];
+  const sentTotal = lines.reduce((sum, l) => sum + Number(l.sent || 0), 0);
+  const orderedTotal = lines.reduce((sum, l) => sum + Number(l.ordered || 0), 0);
+  const partial = lines.some((l) => Number(l.sent) < Number(l.ordered));
+  const exportNote = () => downloadCsv(`delivery-note-${note.order_id}.csv`, lines.map((l) => ({ order_no: note.order_id, store: note.store, sku_code: l.sku_code, description: l.description || "", ordered: l.ordered, sent: l.sent })));
+  return (
+    <div className="bg-white border border-slate-200 rounded-lg p-6 max-w-2xl print:border-0 print:p-0">
+      <div className="flex items-start justify-between mb-4">
+        <div>
+          <div className="text-lg font-semibold text-slate-900">Delivery note</div>
+          <div className="text-sm text-slate-600">No. {note.order_id}</div>
+        </div>
+        <div className="text-right text-sm text-slate-600">
+          <div>Date: {when || "-"}</div>
+          <div>Status: {note.complete ? "Complete" : "Part delivery"}</div>
+        </div>
+      </div>
+      <div className="text-sm mb-1"><span className="text-slate-500">Deliver to:</span> <strong>{note.store || "-"}</strong></div>
+      <div className="text-sm mb-4"><span className="text-slate-500">Picked by:</span> {(note.picked_by || []).join(", ") || "-"}</div>
+      <table className="w-full text-sm mb-3">
+        <thead><tr className="text-left text-slate-500 border-b border-slate-300"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium">Description</th><th className="py-1 font-medium text-right">Ordered</th><th className="py-1 font-medium text-right">Sent</th></tr></thead>
+        <tbody>
+          {lines.map((l) => (
+            <tr key={l.sku_code} className="border-b border-slate-100">
+              <td className="py-1 font-mono">{l.sku_code}</td>
+              <td className="py-1">{l.description || ""}</td>
+              <td className="py-1 text-right">{l.ordered}</td>
+              <td className={`py-1 text-right font-medium ${Number(l.sent) < Number(l.ordered) ? "text-amber-700" : ""}`}>{l.sent}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot><tr className="border-t border-slate-300 font-medium"><td className="py-1" colSpan={2}>Total units</td><td className="py-1 text-right">{orderedTotal}</td><td className="py-1 text-right">{sentTotal}</td></tr></tfoot>
+      </table>
+      {partial && <div className="text-xs text-amber-700 mb-3">Some items were not available in full. The balance will follow when stock is available.</div>}
+      <div className="grid grid-cols-3 gap-6 mt-10 text-xs text-slate-500">
+        <div className="border-t border-slate-400 pt-1">Dispatched by</div>
+        <div className="border-t border-slate-400 pt-1">Received by (name &amp; signature)</div>
+        <div className="border-t border-slate-400 pt-1">Date received</div>
+      </div>
+      <div className="flex gap-2 mt-5 print:hidden">
+        <button type="button" onClick={() => window.print()} className={btnPrimary}>Print</button>
+        <button type="button" onClick={exportNote} className={btnSecondary}>Download CSV</button>
+      </div>
+    </div>
+  );
+}
+
 function Replenishment({ rest, rpc, isPrivileged }) {
   const [tab, setTab] = useState("new");
   const [error, setError] = useState("");
@@ -610,6 +660,11 @@ function Replenishment({ rest, rpc, isPrivileged }) {
   const [pickMeta, setPickMeta] = useState({ party_name: "" });
   const [requireScan, setRequireScan] = usePersistentFlag("scanConfirmPick", false);
   const [confirmedPicks, setConfirmedPicks] = useState(() => new Set());
+  const [batchKeys, setBatchKeys] = useState(() => new Set());
+  const [shortFound, setShortFound] = useState({}); // "request|bin" -> quantity actually found
+  const [justDispatched, setJustDispatched] = useState([]);
+  const [dispatches, setDispatches] = useState([]);
+  const [note, setNote] = useState(null);
 
   // Verify scan — scan mode: repeated scans of the same SKU tally a count,
   // matching how your floor staff actually work.
@@ -630,7 +685,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
       (rows || []).forEach((r) => {
         const key = r.order_id ?? `solo-${r.request_id}`;
         if (!groups.has(key)) groups.set(key, { orderId: r.order_id, storeName: r.store_name, lines: [] });
-        groups.get(key).lines.push({ request_id: r.request_id, sku_code: r.sku_code, qty_requested: r.qty_requested, qty_picked: r.qty_picked, qty_remaining: r.qty_remaining });
+        groups.get(key).lines.push({ storeName: r.store_name, request_id: r.request_id, sku_code: r.sku_code, qty_requested: r.qty_requested, qty_picked: r.qty_picked, qty_remaining: r.qty_remaining });
       });
       setOrders([...groups.entries()].map(([key, v]) => ({ key, ...v })));
     } catch (err) { setError(err.message); }
@@ -659,6 +714,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
     setSelectedOrder(order);
     setPlan([]);
     setConfirmedPicks(new Set());
+    setShortFound({});
     setError("");
     setPlanLoading(true);
     try {
@@ -667,14 +723,47 @@ function Replenishment({ rest, rpc, isPrivileged }) {
     } catch (err) { setError(err.message); } finally { setPlanLoading(false); }
   };
 
-  const pickItems = plan.flatMap((line) => line.allocations.map((a) => ({ key: `${line.request_id}|${a.location_code}`, sku_code: line.sku_code, location_code: a.location_code, qty: a.qty })));
+  // One row per bin to visit, in walking order (rack, section, level), so a single
+  // trip through the warehouse covers the whole list - for one order or several.
+  const pickRows = plan.flatMap((line) => line.allocations.map((a) => ({
+    key: `${line.request_id}|${a.location_code}`, request_id: line.request_id, sku_code: line.sku_code,
+    location_code: a.location_code, planned: a.qty, store: line.storeName || selectedOrder?.storeName || "",
+  }))).sort((x, y) => compareLocations(x.location_code, y.location_code) || x.sku_code.localeCompare(y.sku_code));
+  const effQty = (r) => (shortFound[r.key] !== undefined ? shortFound[r.key] : r.planned);
+  const pickItems = pickRows.filter((r) => effQty(r) > 0).map((r) => ({ key: r.key, sku_code: r.sku_code, location_code: r.location_code, qty: effQty(r) }));
+  const allPicksConfirmed = pickItems.every((it) => confirmedPicks.has(it.key));
+
+  const reportShort = (r) => {
+    const raw = window.prompt(`How many did you actually find at ${r.location_code}? (the list says ${r.planned})`, "0");
+    if (raw === null) return;
+    const n = Number(String(raw).trim());
+    if (!Number.isInteger(n) || n < 0 || n >= r.planned) { setError(`Enter a whole number from 0 to ${r.planned - 1}.`); return; }
+    setError("");
+    setShortFound((prev) => ({ ...prev, [r.key]: n }));
+  };
+  const clearShort = (key) => setShortFound((prev) => { const next = { ...prev }; delete next[key]; return next; });
+
+  const toggleBatch = (key) => setBatchKeys((prev) => { const next = new Set(prev); if (next.has(key)) next.delete(key); else next.add(key); return next; });
+  const pickBatch = () => {
+    const chosen = orders.filter((o) => batchKeys.has(o.key));
+    if (chosen.length < 2) { setError("Tick at least two orders to build a combined pick list."); return; }
+    selectOrder({ key: "batch", orderId: null, isBatch: true, storeName: `${chosen.length} orders combined`, orderIds: chosen.map((o) => o.orderId).filter(Boolean), lines: chosen.flatMap((o) => o.lines.map((l) => ({ ...l, storeName: o.storeName }))) });
+  };
 
   const exportPickList = () => {
-    const rows = plan.flatMap((line) => line.allocations.map((a) => ({
-      store: selectedOrder?.storeName || "", order_id: selectedOrder?.orderId ?? "", pick_from: a.location_code, sku_code: line.sku_code, qty: a.qty,
-    }))).sort((x, y) => x.pick_from.localeCompare(y.pick_from, undefined, { numeric: true }) || x.sku_code.localeCompare(y.sku_code));
+    const rows = pickRows.map((r) => ({ pick_from: r.location_code, sku_code: r.sku_code, qty: effQty(r), store: r.store, order_id: selectedOrder?.isBatch ? "" : (selectedOrder?.orderId ?? "") }));
     if (rows.length === 0) { setError("Nothing to export - no stock allocated."); return; }
-    downloadCsv(`pick-list-${selectedOrder?.orderId ?? "order"}.csv`, rows);
+    downloadCsv(`pick-list-${selectedOrder?.isBatch ? "combined" : (selectedOrder?.orderId ?? "order")}.csv`, rows);
+  };
+
+  const loadDispatches = useCallback(async () => {
+    try { setDispatches((await rpc("recent_dispatches", { p_limit: 50, p_offset: 0 })) || []); }
+    catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message); }
+  }, [rpc]);
+  useEffect(() => { if (tab === "notes") loadDispatches(); }, [tab, loadDispatches]);
+  const openNote = async (orderId) => {
+    setTab("notes"); setError(""); setSuccess("");
+    try { setNote(await rpc("delivery_note", { p_order_id: orderId })); } catch (err) { setError(err.message); }
   };
 
   // Cancels an order that has had nothing picked. Stock is never touched, and a
@@ -690,7 +779,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
     try {
       await rpc("cancel_replenishment_lines", { p_request_ids: selectedOrder.lines.map((l) => l.request_id), p_reason: reason });
       setSuccess(`Cancelled ${label}. Stock was not affected.`);
-      setSelectedOrder(null); setPlan([]); setConfirmedPicks(new Set());
+      setSelectedOrder(null); setPlan([]); setConfirmedPicks(new Set()); setShortFound({});
       loadOpenOrders();
     } catch (err) {
       setError(err.message.includes("does not exist") && err.message.includes("function") ? "Run schema_patch_10.sql in Supabase first." : err.message);
@@ -700,24 +789,31 @@ function Replenishment({ rest, rpc, isPrivileged }) {
 
   const confirmPick = async () => {
     if (!selectedOrder || plan.length === 0) return;
-    if (requireScan && !pickItems.every((it) => confirmedPicks.has(it.key))) { setError("Scan or confirm every line before dispatching."); return; }
+    if (requireScan && !allPicksConfirmed) { setError("Scan or confirm every line before dispatching."); return; }
+    const txns = pickRows.filter((r) => effQty(r) > 0).map((r) => ({
+      request_id: r.request_id, sku_code: r.sku_code, source_location: r.location_code, qty_picked: effQty(r), qty_packed: effQty(r), party_name: pickMeta.party_name,
+    }));
+    const shorts = pickRows.filter((r) => shortFound[r.key] !== undefined);
+    if (txns.length === 0 && shorts.length === 0) { setError("Nothing allocated — no stock available for any line."); return; }
     setError(""); setSuccess("");
     try {
-      const txns = [];
-      plan.forEach((line) => {
-        line.allocations.forEach((a) => {
-          txns.push({ request_id: line.request_id, sku_code: line.sku_code, source_location: a.location_code, qty_picked: a.qty, qty_packed: a.qty, party_name: pickMeta.party_name });
-        });
-      });
-      if (txns.length === 0) { setError("Nothing allocated — no stock available for any line."); return; }
-      await rest("replenishment_transactions", { method: "POST", body: JSON.stringify(txns), prefer: "return=minimal" });
-      // The database marks each request "issued" itself once it is fully picked,
-      // and refuses any pick that would exceed the quantity requested.
-      const shortLines = plan.filter((l) => l.shortage > 0);
-      setSuccess(shortLines.length === 0
-        ? `Order picked and dispatched — ${txns.length} pick(s) logged, stock updated.`
-        : `Picked what was available (${txns.length} pick(s) logged). ${shortLines.length} line(s) still short — those stay open.`);
-      setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" }); setConfirmedPicks(new Set());
+      // All picks are saved in one request: together or not at all.
+      if (txns.length > 0) await rest("replenishment_transactions", { method: "POST", body: JSON.stringify(txns), prefer: "return=minimal" });
+      // The database marks each request "issued" itself once fully picked, and refuses any over-pick.
+      let warn = "";
+      for (const r of shorts) {
+        try {
+          await rpc("report_short_pick", { p_request_id: r.request_id, p_sku: r.sku_code, p_location: r.location_code, p_expected: r.planned, p_found: shortFound[r.key], p_note: null });
+        } catch (e) { warn = ` The pick was saved, but a short-pick report failed: ${e.message}`; }
+      }
+      const shortLines = plan.filter((l) => l.shortage > 0).length;
+      const parts = [txns.length > 0 ? `${txns.length} pick(s) logged, stock updated.` : "No stock moved."];
+      if (shorts.length > 0) parts.push(`${shorts.length} short-pick report(s) sent to a supervisor; those bins won't be offered again until counted.`);
+      if (shortLines > 0 || shorts.length > 0) parts.push("Lines not fully picked stay open for the balance.");
+      setSuccess(parts.join(" ") + warn);
+      const ids = selectedOrder.isBatch ? selectedOrder.orderIds : [selectedOrder.orderId];
+      setJustDispatched(txns.length > 0 ? ids.filter((x) => x != null) : []);
+      setSelectedOrder(null); setPlan([]); setPickMeta({ party_name: "" }); setConfirmedPicks(new Set()); setShortFound({}); setBatchKeys(new Set());
       loadOpenOrders();
     } catch (err) {
       setError(err.message.includes("Over-pick blocked")
@@ -771,9 +867,17 @@ function Replenishment({ rest, rpc, isPrivileged }) {
         {tabBtn("bulk", "Bulk request")}
         {tabBtn("pick", "Pick list")}
         {tabBtn("verify", "Verify scan")}
+        {tabBtn("notes", "Delivery notes")}
       </div>
 
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {tab === "pick" && justDispatched.length > 0 && (
+        <div className="text-sm text-slate-700 mb-3 print:hidden">
+          Delivery note ready:{" "}
+          {justDispatched.map((id) => <button key={id} type="button" onClick={() => openNote(id)} className="text-blue-700 hover:underline mr-2">Order {id}</button>)}
+        </div>
+      )}
 
       {tab === "bulk" && <BulkReplenishRequest rpc={rpc} stores={stores} onDone={loadOpenOrders} />}
 
@@ -807,13 +911,20 @@ function Replenishment({ rest, rpc, isPrivileged }) {
               <h3 className="text-sm font-semibold text-slate-900">Open orders</h3>
               <button onClick={loadOpenOrders} className="text-slate-400 hover:text-slate-700"><RefreshCw className="w-4 h-4" /></button>
             </div>
+            {batchKeys.size >= 2 && (
+              <button type="button" onClick={pickBatch} className={`${btnPrimary} w-full mb-2`}>Pick {batchKeys.size} ticked orders together</button>
+            )}
+            {orders.length > 1 && batchKeys.size < 2 && <div className="text-xs text-slate-400 mb-2">Tick two or more orders to pick them in one trip.</div>}
             <div className="space-y-1 max-h-96 overflow-auto">
               {orders.length === 0 && <div className="text-sm text-slate-400">No open orders.</div>}
               {orders.map((o) => (
-                <button key={o.key} onClick={() => selectOrder(o)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
-                  <div className="font-medium text-slate-900">{o.storeName || "—"} &middot; {o.lines.length} item{o.lines.length > 1 ? "s" : ""}</div>
-                  <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_remaining}${l.qty_picked > 0 ? ` left of ${l.qty_requested}` : ""})`).join(", ")}</div>
-                </button>
+                <div key={o.key} className="flex items-start gap-2">
+                  <input type="checkbox" className="mt-3" checked={batchKeys.has(o.key)} onChange={() => toggleBatch(o.key)} title="Tick to combine with other orders" />
+                  <button onClick={() => { setBatchKeys(new Set()); selectOrder(o); }} className={`flex-1 min-w-0 text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                    <div className="font-medium text-slate-900">{o.storeName || "—"} &middot; {o.lines.length} item{o.lines.length > 1 ? "s" : ""}</div>
+                    <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_remaining}${l.qty_picked > 0 ? ` left of ${l.qty_requested}` : ""})`).join(", ")}</div>
+                  </button>
+                </div>
               ))}
             </div>
           </div>
@@ -821,31 +932,55 @@ function Replenishment({ rest, rpc, isPrivileged }) {
           <div className={card}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
-              {selectedOrder && isPrivileged && <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800 print:hidden">Cancel order</button>}
+              {selectedOrder && isPrivileged && !selectedOrder.isBatch && <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800 print:hidden">Cancel order</button>}
             </div>
             {!selectedOrder && <div className="text-sm text-slate-400">Select an order to auto-generate its pick list.</div>}
             {selectedOrder && planLoading && <div className="text-sm text-slate-400">Finding pick locations...</div>}
             {selectedOrder && !planLoading && (
               <>
-                <table className="w-full text-sm mb-4">
-                  <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium">Pick from</th><th className="py-1 font-medium text-right">Qty</th></tr></thead>
+                <div className="text-xs text-slate-500 mb-2">Walking order: follow the list from the top, rack by rack.</div>
+                <table className="w-full text-sm mb-3">
+                  <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">Bin</th><th className="py-1 font-medium">SKU</th>{selectedOrder.isBatch && <th className="py-1 font-medium">Store</th>}<th className="py-1 font-medium text-right">Qty</th><th className="print:hidden" /></tr></thead>
                   <tbody>
-                    {plan.map((line) => (
-                      <tr key={line.request_id} className="border-b border-slate-100 last:border-0 align-top">
-                        <td className="py-1 font-mono">{line.sku_code}</td>
-                        <td className="py-1">
-                          {line.allocations.length === 0 && <span className="text-red-600 text-xs">No stock available</span>}
-                          {line.allocations.map((a) => <div key={a.location_code} className="font-mono text-xs">{a.location_code} <span className="text-slate-500">&times;{a.qty}</span></div>)}
-                        </td>
-                        <td className="py-1 text-right">
-                          {line.qty_remaining}
-                          {line.qty_picked > 0 && <div className="text-xs text-slate-500">of {line.qty_requested}, {line.qty_picked} done</div>}
-                          {line.shortage > 0 && <div className="text-xs text-red-600">short {line.shortage}</div>}
-                        </td>
+                    {pickRows.map((r) => {
+                      const short = shortFound[r.key] !== undefined;
+                      return (
+                        <tr key={r.key} className="border-b border-slate-100 last:border-0 align-top">
+                          <td className="py-1 font-mono text-xs">{r.location_code}</td>
+                          <td className="py-1 font-mono">{r.sku_code}</td>
+                          {selectedOrder.isBatch && <td className="py-1 text-xs">{r.store}</td>}
+                          <td className="py-1 text-right">
+                            {short ? <span className="text-amber-700">{shortFound[r.key]}<span className="text-xs text-slate-500"> of {r.planned}</span></span> : r.planned}
+                          </td>
+                          <td className="py-1 text-right print:hidden">
+                            {short
+                              ? <button type="button" onClick={() => clearShort(r.key)} className="text-xs text-slate-400 hover:underline">undo</button>
+                              : r.planned > 0 && <button type="button" onClick={() => reportShort(r)} className="text-xs text-amber-700 hover:underline" title="Fewer units here than the list says">Short?</button>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {plan.filter((l) => l.shortage > 0).map((l) => (
+                      <tr key={`short-${l.request_id}`} className="border-b border-slate-100 last:border-0">
+                        <td className="py-1 text-xs text-red-600" colSpan={2}>No stock for <span className="font-mono">{l.sku_code}</span></td>
+                        {selectedOrder.isBatch && <td className="py-1 text-xs">{l.storeName}</td>}
+                        <td className="py-1 text-right text-red-600">short {l.shortage}</td><td className="print:hidden" />
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                {selectedOrder.isBatch && (
+                  <div className="mb-4">
+                    <div className="text-xs font-medium text-slate-500 mb-1">Sort into stores after picking</div>
+                    <table className="w-full text-xs">
+                      <tbody>
+                        {Object.entries(pickRows.reduce((acc, r) => { const k = r.store || "-"; (acc[k] = acc[k] || {}); acc[k][r.sku_code] = (acc[k][r.sku_code] || 0) + effQty(r); return acc; }, {})).map(([store, skus]) => (
+                          <tr key={store} className="border-b border-slate-100 align-top"><td className="py-1 pr-3 font-medium">{store}</td><td className="py-1 font-mono">{Object.entries(skus).map(([k, q]) => `${k} x${q}`).join(", ")}</td></tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
                 <div className="flex flex-wrap gap-2 mb-3 print:hidden">
                   <button type="button" onClick={exportPickList} className={btnSecondary}>Download CSV</button>
                   <button type="button" onClick={() => window.print()} className={btnSecondary}>Print</button>
@@ -856,9 +991,33 @@ function Replenishment({ rest, rpc, isPrivileged }) {
                 </label>
                 {requireScan && pickItems.length > 0 && <ScanConfirm items={pickItems} confirmed={confirmedPicks} setConfirmed={setConfirmedPicks} verb="Pick" />}
                 <Field label="Picked/packed by"><input className={inputCls} value={pickMeta.party_name} onChange={(e) => setPickMeta({ party_name: e.target.value })} /></Field>
-                <button onClick={confirmPick} disabled={requireScan && !pickItems.every((it) => confirmedPicks.has(it.key))} className={`${btnPrimary} print:hidden`}>Confirm pick & dispatch order</button>
+                <button onClick={confirmPick} disabled={requireScan && !allPicksConfirmed} className={`${btnPrimary} print:hidden`}>{selectedOrder.isBatch ? "Confirm combined pick & dispatch" : "Confirm pick & dispatch order"}</button>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {tab === "notes" && (
+        <div className="grid grid-cols-3 gap-5">
+          <div className={`${card} print:hidden col-span-1`}>
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-slate-900">Dispatched orders</h3>
+              <button onClick={loadDispatches} className="text-slate-400 hover:text-slate-700"><RefreshCw className="w-4 h-4" /></button>
+            </div>
+            <div className="space-y-1 max-h-[32rem] overflow-auto">
+              {dispatches.length === 0 && <div className="text-sm text-slate-400">Nothing dispatched yet.</div>}
+              {dispatches.map((d) => (
+                <button key={d.order_id} onClick={() => openNote(d.order_id)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${note?.order_id === d.order_id ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                  <div className="font-medium text-slate-900">Order {d.order_id} &middot; {d.store_name || "-"}</div>
+                  <div className="text-xs text-slate-500">{d.units_sent} unit(s) &middot; {new Date(d.last_dispatch).toLocaleDateString("en-GB", { timeZone: "Africa/Lagos" })}{d.fully_sent ? "" : " · part delivery"}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="col-span-2">
+            {!note && <div className="text-sm text-slate-400">Choose an order to see its delivery note.</div>}
+            {note && <DeliveryNote note={note} />}
           </div>
         </div>
       )}
@@ -1890,7 +2049,635 @@ function ManageLocations({ rest, rpc }) {
   );
 }
 
-function Reports({ rpc, isAdmin }) {
+function Tile({ label, value, sub, tone = "slate", onClick }) {
+  const tones = { slate: "text-slate-900", green: "text-emerald-700", blue: "text-blue-700", amber: "text-amber-700", red: "text-red-600" };
+  const Tag = onClick ? "button" : "div";
+  return (
+    <Tag onClick={onClick} className={`text-left ${card} ${onClick ? "hover:border-blue-300 cursor-pointer" : ""}`}>
+      <div className="text-xs text-slate-500 mb-1">{label}</div>
+      <div className={`text-2xl font-semibold ${tones[tone]}`}>{value}</div>
+      {sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}
+    </Tag>
+  );
+}
+
+function Home({ rpc, setPage, isPrivileged }) {
+  const [stats, setStats] = useState(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true); setError("");
+    try { setStats(await rpc("dashboard_stats", {})); }
+    catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message); }
+    finally { setLoading(false); }
+  }, [rpc]);
+  useEffect(() => { load(); }, [load]);
+
+  const n = (v) => Number(v || 0).toLocaleString();
+  const days = stats?.last_7_days || [];
+  const peak = Math.max(1, ...days.map((d) => Math.max(Number(d.received), Number(d.dispatched))));
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-base font-semibold text-slate-900">Home</h2>
+        <button onClick={load} className="text-slate-400 hover:text-slate-700" title="Refresh"><RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} /></button>
+      </div>
+      <Banner error={error} success="" onClear={() => setError("")} />
+      {!stats && !error && <div className="text-sm text-slate-400">Loading...</div>}
+      {stats && (
+        <>
+          <div className="text-xs font-medium text-slate-500 mb-2">Today</div>
+          <div className="grid grid-cols-3 gap-4 mb-6">
+            <Tile label="Received today" value={n(stats.received_today)} sub="units from suppliers" tone="green" onClick={() => setPage("inbound")} />
+            <Tile label="Dispatched today" value={n(stats.dispatched_today)} sub="units picked for stores" tone="blue" onClick={() => setPage("replenishment")} />
+            <Tile label="Returns today" value={n(stats.returns_today)} sub="units back in" onClick={() => setPage("ledger")} />
+          </div>
+
+          <div className="text-xs font-medium text-slate-500 mb-2">Needs attention</div>
+          <div className="grid grid-cols-4 gap-4 mb-6">
+            <Tile label="Open orders" value={n(stats.open_orders)} sub={`${n(stats.open_units)} units to pick`} tone={Number(stats.open_orders) > 0 ? "amber" : "slate"} onClick={() => setPage("replenishment")} />
+            <Tile label="Low stock SKUs" value={n(stats.low_stock)} sub="below reorder level or short for orders" tone={Number(stats.low_stock) > 0 ? "red" : "slate"} onClick={() => setPage("reports")} />
+            <Tile label="Short-pick reports" value={n(stats.open_short_picks)} sub="waiting for a bin count" tone={Number(stats.open_short_picks) > 0 ? "red" : "slate"} onClick={isPrivileged ? () => setPage("audit") : undefined} />
+            <Tile label="Bins never counted" value={`${n(stats.bins_never_counted)}`} sub={`of ${n(stats.bins_with_stock)} bins holding stock`} tone={Number(stats.bins_never_counted) > 0 ? "amber" : "green"} onClick={isPrivileged ? () => setPage("count") : undefined} />
+          </div>
+
+          <div className="text-xs font-medium text-slate-500 mb-2">Warehouse</div>
+          <div className="grid grid-cols-4 gap-4 mb-6">
+            <Tile label="Units on hand" value={n(stats.units_on_hand)} onClick={() => setPage("overview")} />
+            <Tile label="SKUs in stock" value={n(stats.skus_in_stock)} onClick={() => setPage("overview")} />
+            <Tile label="Empty locations" value={n(stats.empty_locations)} sub={`of ${n(stats.active_locations)} active`} />
+            <Tile label="Stock accuracy check" value="Run" sub="compare history with shelves" onClick={() => setPage("reports")} />
+          </div>
+
+          <div className={card}>
+            <div className="flex items-center justify-between mb-3">
+              <div className="text-sm font-semibold text-slate-900">Last 7 days</div>
+              <div className="flex gap-3 text-xs text-slate-500"><span><span className="inline-block w-2 h-2 bg-emerald-500 rounded-sm mr-1" />Received</span><span><span className="inline-block w-2 h-2 bg-blue-600 rounded-sm mr-1" />Dispatched</span></div>
+            </div>
+            <div className="flex items-end gap-3 h-32">
+              {days.map((d) => (
+                <div key={d.day} className="flex-1 flex flex-col items-center justify-end h-full">
+                  <div className="flex items-end gap-1 h-24 w-full justify-center">
+                    <div className="w-3 bg-emerald-500 rounded-t" style={{ height: `${(Number(d.received) / peak) * 100}%`, minHeight: Number(d.received) > 0 ? 2 : 0 }} title={`Received ${d.received}`} />
+                    <div className="w-3 bg-blue-600 rounded-t" style={{ height: `${(Number(d.dispatched) / peak) * 100}%`, minHeight: Number(d.dispatched) > 0 ? 2 : 0 }} title={`Dispatched ${d.dispatched}`} />
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-1">{new Date(d.day + "T12:00:00").toLocaleDateString("en-GB", { weekday: "short", day: "numeric" })}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Stock take by bin: count everything physically in a bin, compare with what the
+// system says, then post the differences as logged adjustments.
+function StockTake({ rest, rpc, preset, clearPreset }) {
+  const [step, setStep] = useState("choose"); // choose | count | review
+  const [bins, setBins] = useState([]);
+  const [binInput, setBinInput] = useState("");
+  const [bin, setBin] = useState("");
+  const [lines, setLines] = useState([]); // [{sku_code, qty}]
+  const [scanValue, setScanValue] = useState("");
+  const [tick, setTick] = useState(0);
+  const [review, setReview] = useState([]);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const loadBins = useCallback(async () => {
+    try { setBins((await rpc("bins_to_count", { p_limit: 40 })) || []); }
+    catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message); }
+  }, [rpc]);
+  useEffect(() => { loadBins(); }, [loadBins]);
+
+  const startCount = useCallback(async (code) => {
+    const value = String(code || "").trim();
+    if (!value) { setError("Enter or scan a bin code."); return; }
+    setError(""); setSuccess("");
+    try {
+      const rows = await rest(`locations?select=location_code&location_code=eq.${encodeURIComponent(value)}`);
+      if (!rows || rows.length === 0) { setError(`Location ${value} not found.`); return; }
+      setBin(value); setLines([]); setReview([]); setNote(""); setStep("count"); setTick((t) => t + 1);
+    } catch (err) { setError(err.message); }
+  }, [rest]);
+
+  useEffect(() => { if (preset) { startCount(preset); clearPreset(); } }, [preset, startCount, clearPreset]);
+
+  const addScan = (code) => {
+    setLines((prev) => {
+      const i = prev.findIndex((l) => l.sku_code === code);
+      if (i >= 0) return prev.map((l, idx) => (idx === i ? { ...l, qty: l.qty + 1 } : l));
+      return [...prev, { sku_code: code, qty: 1 }];
+    });
+    setScanValue(""); setTick((t) => t + 1);
+  };
+  const setQty = (sku, v) => setLines((prev) => prev.map((l) => (l.sku_code === sku ? { ...l, qty: Math.max(0, Number(String(v).replace(/[^0-9]/g, "")) || 0) } : l)));
+  const removeLine = (sku) => setLines((prev) => prev.filter((l) => l.sku_code !== sku));
+
+  const countsPayload = () => lines.filter((l) => l.qty > 0).map((l) => ({ sku_code: l.sku_code, qty: l.qty }));
+
+  const goReview = async () => {
+    setError(""); setBusy(true);
+    try {
+      setReview((await rpc("bin_count_preview", { p_location: bin, p_counts: countsPayload() })) || []);
+      setStep("review");
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const post = async () => {
+    setError(""); setBusy(true);
+    try {
+      const r = await rpc("post_bin_count", { p_location: bin, p_counts: countsPayload(), p_note: note });
+      const changed = Number(r?.changed_lines || 0);
+      setSuccess(changed === 0 ? `Bin ${bin} counted - everything matched.` : `Bin ${bin} counted: ${changed} line(s) corrected (${r.variance_units} unit(s) of difference). Every change is in the ledger.`);
+      setStep("choose"); setBin(""); setBinInput(""); setLines([]); setReview([]);
+      loadBins();
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const unknown = review.filter((r) => !r.known);
+  const diffs = review.filter((r) => r.diff !== 0);
+
+  return (
+    <div>
+      <h2 className="text-base font-semibold text-slate-900 mb-4">Stock take by bin</h2>
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {step === "choose" && (
+        <div className="grid grid-cols-2 gap-5">
+          <div className={card}>
+            <p className="text-xs text-slate-500 mb-3">Count every item physically in one bin. Anything the system thinks is there but you don't count is treated as missing. Differences are posted as logged adjustments.</p>
+            <Field label="Bin to count"><input className={inputCls} value={binInput} onChange={(e) => setBinInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); startCount(binInput); } }} placeholder="Scan or type a bin code" /></Field>
+            <button onClick={() => startCount(binInput)} className={btnPrimary}>Start counting</button>
+          </div>
+          <div className={card}>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-sm font-semibold text-slate-900">Count these next</div>
+              <button onClick={loadBins} className="text-slate-400 hover:text-slate-700"><RefreshCw className="w-4 h-4" /></button>
+            </div>
+            <div className="text-xs text-slate-500 mb-2">Bins holding stock, never-counted first, then the oldest count.</div>
+            <div className="max-h-96 overflow-auto">
+              {bins.length === 0 && <div className="text-sm text-slate-400">No bins with stock.</div>}
+              {bins.map((b) => (
+                <button key={b.location_code} onClick={() => startCount(b.location_code)} className="w-full text-left flex items-center justify-between py-1.5 px-2 text-sm hover:bg-slate-50 rounded border-b border-slate-100">
+                  <span><span className="font-mono">{b.location_code}</span> <span className="text-xs text-slate-500">{b.skus} SKU, {b.units} units</span></span>
+                  <span className={`text-xs ${b.last_counted ? "text-slate-500" : "text-amber-700"}`}>{b.last_counted ? new Date(b.last_counted).toLocaleDateString("en-GB", { timeZone: "Africa/Lagos" }) : "never counted"}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {step === "count" && (
+        <div className={`${card} max-w-xl`}>
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-sm font-semibold text-slate-900">Counting <span className="font-mono">{bin}</span></div>
+            <button onClick={() => { setStep("choose"); setBin(""); setLines([]); }} className="text-xs text-slate-400 hover:underline">Cancel</button>
+          </div>
+          <p className="text-xs text-slate-500 mb-2">Scan each unit in the bin. Scanning the same SKU again adds one. You can also correct a quantity by typing.</p>
+          <ScanField value={scanValue} onChange={setScanValue} onScan={addScan} refocusKey={tick} placeholder="Scan an item" />
+          <div className="mt-3 max-h-72 overflow-auto">
+            {lines.length === 0 && <div className="text-sm text-slate-400">Nothing counted yet. An empty bin is valid - go straight to review.</div>}
+            {lines.map((l) => (
+              <div key={l.sku_code} className="flex items-center justify-between py-1 border-b border-slate-100 text-sm">
+                <span className="font-mono">{l.sku_code}</span>
+                <span className="flex items-center gap-2">
+                  <input className={`${inputCls} !w-20`} type="text" inputMode="numeric" value={l.qty} onChange={(e) => setQty(l.sku_code, e.target.value)} />
+                  <button onClick={() => removeLine(l.sku_code)} className="text-slate-400 hover:text-red-600">&times;</button>
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="mt-4"><button onClick={goReview} disabled={busy} className={btnPrimary}>{busy ? "Checking..." : "Review differences"}</button></div>
+        </div>
+      )}
+
+      {step === "review" && (
+        <div className={`${card} max-w-xl`}>
+          <div className="text-sm font-semibold text-slate-900 mb-2">Review - <span className="font-mono">{bin}</span></div>
+          {diffs.length === 0
+            ? <div className="text-sm text-emerald-700 mb-3">Everything matches the system.</div>
+            : <div className="text-sm text-amber-700 mb-3">{diffs.length} line(s) differ. Posting will correct the system to your count.</div>}
+          <table className="w-full text-sm mb-3">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1 font-medium">SKU</th><th className="py-1 font-medium text-right">System</th><th className="py-1 font-medium text-right">Counted</th><th className="py-1 font-medium text-right">Difference</th></tr></thead>
+            <tbody>
+              {review.map((r) => (
+                <tr key={r.sku_code} className="border-b border-slate-100 last:border-0">
+                  <td className="py-1 font-mono">{r.sku_code}{!r.known && <span className="text-xs text-red-600 ml-2">not in master list</span>}</td>
+                  <td className="py-1 text-right">{r.system_qty}</td><td className="py-1 text-right">{r.counted_qty}</td>
+                  <td className={`py-1 text-right font-medium ${r.diff < 0 ? "text-red-600" : r.diff > 0 ? "text-emerald-700" : "text-slate-400"}`}>{r.diff > 0 ? `+${r.diff}` : r.diff}</td>
+                </tr>
+              ))}
+              {review.length === 0 && <tr><td colSpan={4} className="py-2 text-slate-400">Bin is empty in the system and nothing was counted.</td></tr>}
+            </tbody>
+          </table>
+          {unknown.length > 0 && <div className="text-xs text-red-600 mb-3">Some scanned codes aren't in the master list. Go back and remove them (or add them under SKU lookup / add) before posting.</div>}
+          <Field label="Note (optional)"><input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. monthly cycle count" /></Field>
+          <div className="flex gap-2">
+            <button onClick={post} disabled={busy || unknown.length > 0} className={btnPrimary}>{busy ? "Posting..." : "Post count"}</button>
+            <button onClick={() => setStep("count")} className={btnSecondary}>Back to counting</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MoveStock({ rest, rpc }) {
+  const [mode, setMode] = useState("sku");
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [busy, setBusy] = useState(false);
+  // single SKU
+  const [skuQuery, setSkuQuery] = useState("");
+  const [sku, setSku] = useState("");
+  const [holdings, setHoldings] = useState([]);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [qty, setQty] = useState("");
+  const [note, setNote] = useState("");
+  // whole bin
+  const [binFrom, setBinFrom] = useState("");
+  const [binTo, setBinTo] = useState("");
+
+  const loadHoldings = async (code) => {
+    try {
+      const rows = await rest(`sku_stock?select=location_code,quantity&sku_code=eq.${encodeURIComponent(code)}&quantity=gt.0&order=quantity.desc&limit=50`);
+      setHoldings(rows || []);
+      if (rows && rows.length === 1) { setFrom(rows[0].location_code); setQty(String(rows[0].quantity)); } else { setFrom(""); setQty(""); }
+    } catch (err) { setError(err.message); }
+  };
+
+  const chooseSku = (r) => { setSku(r.sku_code); setSkuQuery(r.sku_code); setTo(""); setSuccess(""); setError(""); loadHoldings(r.sku_code); };
+  const chooseFrom = (h) => { setFrom(h.location_code); setQty(String(h.quantity)); };
+
+  const submitMove = async (e) => {
+    e.preventDefault();
+    const q = Number(qty);
+    if (!sku || !from || !to.trim() || !(q > 0)) { setError("Choose a SKU, the bin it's in, the destination bin and a quantity."); return; }
+    setBusy(true); setError(""); setSuccess("");
+    try {
+      await rpc("move_stock", { p_sku: sku, p_from: from, p_to: to.trim(), p_qty: q, p_note: note });
+      setSuccess(`Moved ${q} x ${sku} from ${from} to ${to.trim()}.`);
+      setTo(""); setNote("");
+      loadHoldings(sku);
+    } catch (err) {
+      setError(err.message.includes("does not exist") && err.message.includes("function") ? "Run schema_patch_11.sql in Supabase first." : err.message);
+    } finally { setBusy(false); }
+  };
+
+  const submitBin = async (e) => {
+    e.preventDefault();
+    if (!binFrom.trim() || !binTo.trim()) { setError("Enter both bins."); return; }
+    if (!window.confirm(`Move EVERYTHING in ${binFrom.trim()} to ${binTo.trim()}?`)) return;
+    setBusy(true); setError(""); setSuccess("");
+    try {
+      const n = await rpc("move_bin", { p_from: binFrom.trim(), p_to: binTo.trim(), p_note: null });
+      setSuccess(`Moved ${n} SKU line(s) from ${binFrom.trim()} to ${binTo.trim()}. ${binFrom.trim()} is now empty and can be reused.`);
+      setBinFrom(""); setBinTo("");
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  const modeBtn = (id, label) => (
+    <button onClick={() => { setMode(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${mode === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+  );
+
+  return (
+    <div>
+      <h2 className="text-base font-semibold text-slate-900 mb-4">Move stock</h2>
+      <div className="flex gap-1 mb-4">{modeBtn("sku", "Move a SKU")}{modeBtn("bin", "Move a whole bin")}</div>
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {mode === "sku" && (
+        <form onSubmit={submitMove} className={`${card} max-w-xl`}>
+          <p className="text-xs text-slate-500 mb-3">Move units from one bin to another. It's logged as one move, so stock totals don't change.</p>
+          <Field label="SKU"><SkuSearchInput rest={rest} value={skuQuery} onChange={(v) => { setSkuQuery(v); if (v !== sku) { setSku(""); setHoldings([]); setFrom(""); } }} onSelect={chooseSku} placeholder="Search or scan the SKU" /></Field>
+          {sku && (
+            <div className="mb-3">
+              <span className="block text-xs font-medium text-slate-500 mb-1">Currently in</span>
+              {holdings.length === 0 && <div className="text-sm text-slate-400">No stock recorded for this SKU.</div>}
+              <div className="flex flex-wrap gap-2">
+                {holdings.map((h) => (
+                  <button type="button" key={h.location_code} onClick={() => chooseFrom(h)} className={`px-2 py-1 rounded border text-xs font-mono ${from === h.location_code ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>{h.location_code} <span className="text-slate-500">x{h.quantity}</span></button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="To bin"><input className={inputCls} value={to} onChange={(e) => setTo(e.target.value)} placeholder="Scan or type the new bin" /></Field>
+            <Field label="Quantity"><input className={inputCls} type="text" inputMode="numeric" value={qty} onChange={(e) => setQty(e.target.value.replace(/[^0-9]/g, ""))} /></Field>
+          </div>
+          <Field label="Note (optional)"><input className={inputCls} value={note} onChange={(e) => setNote(e.target.value)} /></Field>
+          <button type="submit" disabled={busy} className={btnPrimary}>{busy ? "Moving..." : "Move"}</button>
+        </form>
+      )}
+
+      {mode === "bin" && (
+        <form onSubmit={submitBin} className={`${card} max-w-xl`}>
+          <p className="text-xs text-slate-500 mb-3">Move everything in one bin to another - useful for consolidating partly empty boxes. The old bin becomes empty and can be reused.</p>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="From bin"><input className={inputCls} value={binFrom} onChange={(e) => setBinFrom(e.target.value)} /></Field>
+            <Field label="To bin"><input className={inputCls} value={binTo} onChange={(e) => setBinTo(e.target.value)} /></Field>
+          </div>
+          <button type="submit" disabled={busy} className={btnPrimary}>{busy ? "Moving..." : "Move everything"}</button>
+        </form>
+      )}
+    </div>
+  );
+}
+
+function Audit({ rest, rpc, goCount }) {
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
+  const [tab, setTab] = useState("activity");
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [staff, setStaff] = useState([]);
+  const [stores, setStores] = useState([]);
+  // activity
+  const [rows, setRows] = useState([]);
+  const [page, setPage] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [userId, setUserId] = useState("");
+  const [kind, setKind] = useState("");
+  const [from, setFrom] = useState(today.slice(0, 8) + "01");
+  const [to, setTo] = useState(today);
+  const [hideImports, setHideImports] = useState(true);
+  // short picks / cancelled
+  const [exceptions, setExceptions] = useState([]);
+  const [onlyOpen, setOnlyOpen] = useState(true);
+  const [cancelled, setCancelled] = useState([]);
+  const AUDIT_PAGE = 50;
+  const emailOf = (id) => staff.find((s) => s.id === id)?.email || (id ? "unknown user" : "-");
+
+  useEffect(() => {
+    rpc("staff_directory", {}).then((r) => setStaff(r || [])).catch((e) => setError(e.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : e.message));
+    rest("stores?select=id,name").then((r) => setStores(r || [])).catch(() => {});
+  }, [rpc, rest]);
+
+  const loadActivity = useCallback(async () => {
+    if (!from || !to || from > to) { setError("Pick a valid date range."); return; }
+    setLoading(true); setError("");
+    try {
+      const start = new Date(`${from}T00:00:00+01:00`).toISOString();
+      const end = new Date(new Date(`${to}T00:00:00+01:00`).getTime() + 24 * 3600 * 1000).toISOString();
+      let q = `activity_log?select=*&order=at.desc&limit=${AUDIT_PAGE + 1}&offset=${page * AUDIT_PAGE}&at=gte.${encodeURIComponent(start)}&at=lt.${encodeURIComponent(end)}`;
+      if (userId) q += `&user_id=eq.${userId}`;
+      if (kind) q += `&kind=eq.${encodeURIComponent(kind)}`;
+      if (hideImports) q += `&detail=not.like.${encodeURIComponent("import*")}&detail=not.like.${encodeURIComponent("ledger baseline*")}`;
+      const data = (await rest(q)) || [];
+      setHasMore(data.length > AUDIT_PAGE);
+      setRows(data.slice(0, AUDIT_PAGE));
+    } catch (err) {
+      setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message);
+    } finally { setLoading(false); }
+  }, [rest, from, to, userId, kind, hideImports, page]);
+
+  const loadExceptions = useCallback(async () => {
+    try {
+      setExceptions((await rest(`pick_exceptions?select=*&order=reported_at.desc&limit=100${onlyOpen ? "&resolved=eq.false" : ""}`)) || []);
+    } catch (err) { setError(err.message); }
+  }, [rest, onlyOpen]);
+
+  const loadCancelled = useCallback(async () => {
+    try { setCancelled((await rest("cancelled_orders?select=*&order=cancelled_at.desc&limit=100")) || []); }
+    catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_10.sql in Supabase first." : err.message); }
+  }, [rest]);
+
+  useEffect(() => { if (tab === "activity") loadActivity(); }, [tab, loadActivity]);
+  useEffect(() => { if (tab === "short") loadExceptions(); }, [tab, loadExceptions]);
+  useEffect(() => { if (tab === "cancelled") loadCancelled(); }, [tab, loadCancelled]);
+  useEffect(() => { setPage(0); }, [from, to, userId, kind, hideImports]);
+
+  const resolve = async (id) => {
+    const reason = window.prompt("What was the outcome? (optional)", "");
+    if (reason === null) return;
+    setError(""); setSuccess("");
+    try { await rpc("resolve_pick_exception", { p_id: id, p_note: reason }); setSuccess("Marked as resolved."); loadExceptions(); }
+    catch (err) { setError(err.message); }
+  };
+
+  const fmt = (t) => new Date(t).toLocaleString("en-GB", { timeZone: "Africa/Lagos", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  const kinds = ["receive", "pick", "adjustment", "move", "bin count", "short pick", "order created", "order cancelled"];
+  const tabBtn = (id, label) => (
+    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+  );
+
+  return (
+    <div>
+      <h2 className="text-base font-semibold text-slate-900 mb-4">Audit</h2>
+      <div className="flex gap-1 mb-4">{tabBtn("activity", "Who did what")}{tabBtn("short", "Short picks")}{tabBtn("cancelled", "Cancelled orders")}</div>
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+
+      {tab === "activity" && (
+        <div>
+          <div className={`${card} mb-4`}>
+            <div className="grid grid-cols-4 gap-3">
+              <Field label="From"><input type="date" className={inputCls} value={from} onChange={(e) => setFrom(e.target.value)} /></Field>
+              <Field label="To"><input type="date" className={inputCls} value={to} onChange={(e) => setTo(e.target.value)} /></Field>
+              <Field label="Person">
+                <select className={inputCls} value={userId} onChange={(e) => setUserId(e.target.value)}>
+                  <option value="">Everyone</option>
+                  {staff.map((s) => <option key={s.id} value={s.id}>{s.email}</option>)}
+                </select>
+              </Field>
+              <Field label="Action">
+                <select className={inputCls} value={kind} onChange={(e) => setKind(e.target.value)}>
+                  <option value="">All actions</option>
+                  {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+                </select>
+              </Field>
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-600"><input type="checkbox" checked={hideImports} onChange={(e) => setHideImports(e.target.checked)} />Hide bulk-import and baseline entries</label>
+          </div>
+          <div className={card}>
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">When</th><th className="py-1.5 font-medium">Who</th><th className="py-1.5 font-medium">Action</th><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium">Bin</th><th className="py-1.5 font-medium text-right">Qty</th><th className="py-1.5 font-medium">Detail</th></tr></thead>
+              <tbody>
+                {loading && <tr><td colSpan={7} className="py-3 text-slate-400">Loading...</td></tr>}
+                {!loading && rows.length === 0 && <tr><td colSpan={7} className="py-3 text-slate-400">Nothing in this range.</td></tr>}
+                {rows.map((r, i) => (
+                  <tr key={`${r.at}-${i}`} className="border-b border-slate-100 last:border-0 align-top">
+                    <td className="py-1.5 text-xs whitespace-nowrap">{fmt(r.at)}</td>
+                    <td className="py-1.5 text-xs">{emailOf(r.user_id)}</td>
+                    <td className="py-1.5"><span className="text-xs px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">{r.kind}</span></td>
+                    <td className="py-1.5 font-mono text-xs">{r.sku_code || ""}</td>
+                    <td className="py-1.5 font-mono text-xs">{r.location_code || ""}</td>
+                    <td className="py-1.5 text-right">{r.quantity ?? ""}</td>
+                    <td className="py-1.5 text-xs text-slate-600">{r.detail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <Pager page={page} setPage={setPage} hasMore={hasMore} />
+          </div>
+        </div>
+      )}
+
+      {tab === "short" && (
+        <div className={card}>
+          <div className="flex items-center justify-between mb-3">
+            <p className="text-xs text-slate-500 max-w-xl">Pickers report these when a bin held fewer items than the pick list said. Until a supervisor counts the bin, pickers aren't sent back to it. Posting a bin count settles the report automatically.</p>
+            <label className="flex items-center gap-2 text-xs text-slate-600 shrink-0"><input type="checkbox" checked={onlyOpen} onChange={(e) => setOnlyOpen(e.target.checked)} />Open only</label>
+          </div>
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">When</th><th className="py-1.5 font-medium">Reported by</th><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium">Bin</th><th className="py-1.5 font-medium text-right">Expected</th><th className="py-1.5 font-medium text-right">Found</th><th className="py-1.5 font-medium">Status</th><th /></tr></thead>
+            <tbody>
+              {exceptions.length === 0 && <tr><td colSpan={8} className="py-3 text-slate-400">No short-pick reports.</td></tr>}
+              {exceptions.map((x) => (
+                <tr key={x.id} className="border-b border-slate-100 last:border-0 align-top">
+                  <td className="py-1.5 text-xs whitespace-nowrap">{fmt(x.reported_at)}</td>
+                  <td className="py-1.5 text-xs">{emailOf(x.reported_by)}</td>
+                  <td className="py-1.5 font-mono text-xs">{x.sku_code}</td>
+                  <td className="py-1.5 font-mono text-xs">{x.location_code}</td>
+                  <td className="py-1.5 text-right">{x.expected_qty}</td>
+                  <td className="py-1.5 text-right text-red-600">{x.found_qty}</td>
+                  <td className="py-1.5 text-xs">{x.resolved ? <span className="text-emerald-700">{x.resolution || "resolved"}</span> : <span className="text-amber-700">open</span>}</td>
+                  <td className="py-1.5 text-right whitespace-nowrap">
+                    {!x.resolved && <><button onClick={() => goCount(x.location_code)} className="text-xs text-blue-700 hover:underline mr-3">Count this bin</button><button onClick={() => resolve(x.id)} className="text-xs text-slate-500 hover:underline">Mark resolved</button></>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === "cancelled" && (
+        <div className={card}>
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">When</th><th className="py-1.5 font-medium">By</th><th className="py-1.5 font-medium">Order</th><th className="py-1.5 font-medium">Store</th><th className="py-1.5 font-medium">Lines</th><th className="py-1.5 font-medium">Reason</th></tr></thead>
+            <tbody>
+              {cancelled.length === 0 && <tr><td colSpan={6} className="py-3 text-slate-400">No cancelled orders.</td></tr>}
+              {cancelled.map((c) => (
+                <tr key={c.id} className="border-b border-slate-100 last:border-0 align-top">
+                  <td className="py-1.5 text-xs whitespace-nowrap">{fmt(c.cancelled_at)}</td>
+                  <td className="py-1.5 text-xs">{emailOf(c.cancelled_by)}</td>
+                  <td className="py-1.5">{c.order_id ?? "-"}</td>
+                  <td className="py-1.5 text-xs">{stores.find((s) => s.id === c.store_id)?.name || "-"}</td>
+                  <td className="py-1.5 text-xs font-mono">{(c.lines || []).map((l) => `${l.sku_code} x${l.qty}`).join(", ")}</td>
+                  <td className="py-1.5 text-xs text-slate-600">{c.reason || ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReorderLevel({ rest, rpc, skuCode }) {
+  const [val, setVal] = useState("");
+  const [msg, setMsg] = useState("");
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    setReady(false); setMsg("");
+    rest(`skus?select=reorder_level&sku_code=eq.${encodeURIComponent(skuCode)}`)
+      .then((r) => { setVal(r && r[0] && r[0].reorder_level != null ? String(r[0].reorder_level) : ""); setReady(true); })
+      .catch(() => setReady(false));
+  }, [rest, skuCode]);
+  if (!ready) return null;
+  const save = async () => {
+    try { await rpc("set_reorder_levels", { p_rows: [{ sku_code: skuCode, reorder_level: val }] }); setMsg("Saved"); }
+    catch (err) { setMsg(err.message); }
+  };
+  return (
+    <div className="flex items-center gap-2 mt-2 text-xs text-slate-500">
+      Reorder level
+      <input className={`${inputCls} !w-20`} type="text" inputMode="numeric" value={val} onChange={(e) => { setVal(e.target.value.replace(/[^0-9]/g, "")); setMsg(""); }} placeholder="none" />
+      <button onClick={save} className={`${btnSecondary} !py-1 !px-2`}>Save</button>
+      <span>{msg}</span>
+    </div>
+  );
+}
+
+function LowStock({ rpc, isPrivileged }) {
+  const [rows, setRows] = useState([]);
+  const [page, setPage] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  const [busy, setBusy] = useState(false);
+  const N = 50;
+  const load = useCallback(async () => {
+    try {
+      const d = (await rpc("low_stock", { p_limit: N + 1, p_offset: page * N })) || [];
+      setHasMore(d.length > N); setRows(d.slice(0, N));
+    } catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message); }
+  }, [rpc, page]);
+  useEffect(() => { load(); }, [load]);
+
+  const exportAll = async () => {
+    try {
+      const all = [];
+      for (let o = 0; o < 100000; o += 1000) {
+        const d = (await rpc("low_stock", { p_limit: 1000, p_offset: o })) || [];
+        all.push(...d); if (d.length < 1000) break;
+      }
+      downloadCsv("low-stock.csv", [["sku_code", "description", "reorder_level", "on_hand", "committed", "short_for_orders"], ...all.map((r) => [r.sku_code, r.description, r.reorder_level, r.on_hand, r.committed, r.short_for_orders])]);
+    } catch (err) { setError(err.message); }
+  };
+
+  const upload = async (e) => {
+    const file = e.target.files && e.target.files[0]; e.target.value = "";
+    if (!file) return;
+    setBusy(true); setError(""); setSuccess("");
+    try {
+      const data = await readSheetRows(file);
+      if (!data.length) throw new Error("The file has no rows.");
+      const skuCol = findColumn(data[0], ["sku_code", "sku code", "sku", "barcode"]);
+      const lvlCol = findColumn(data[0], ["reorder_level", "reorder level", "reorder", "min", "minimum"]);
+      if (!skuCol || !lvlCol) throw new Error("Expected columns: sku_code and reorder_level (or min / reorder).");
+      const out = data.map((r) => ({ sku_code: String(r[skuCol] ?? "").trim(), reorder_level: String(r[lvlCol] ?? "").trim() })).filter((r) => r.sku_code);
+      let updated = 0; const unknown = [];
+      for (const part of chunk(out, 2000)) {
+        const r = await rpc("set_reorder_levels", { p_rows: part });
+        updated += Number(r.updated || 0); if (r.unknown_sample) unknown.push(r.unknown_sample);
+      }
+      setSuccess(`Updated ${updated} SKU(s).${unknown.length ? ` Not in master list (sample): ${unknown[0]}` : ""}`);
+      load();
+    } catch (err) { setError(err.message); } finally { setBusy(false); }
+  };
+
+  return (
+    <div>
+      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+      <div className={`${card} mb-4`}>
+        <p className="text-xs text-slate-500 mb-2">SKUs whose free stock is below their reorder level, or that open orders need more of than is on the shelf.</p>
+        <div className="flex gap-2 items-center">
+          <button onClick={exportAll} className={btnSecondary}>Export CSV</button>
+          {isPrivileged && <label className={`${btnSecondary} cursor-pointer`}>{busy ? "Uploading..." : "Upload reorder levels"}<input type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={upload} disabled={busy} /></label>}
+        </div>
+      </div>
+      <div className={card}>
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium">Description</th><th className="py-1.5 font-medium text-right">Reorder level</th><th className="py-1.5 font-medium text-right">On hand</th><th className="py-1.5 font-medium text-right">Committed</th><th className="py-1.5 font-medium text-right">Short for orders</th></tr></thead>
+          <tbody>
+            {rows.length === 0 && <tr><td colSpan={6} className="py-3 text-slate-400">Nothing is low.</td></tr>}
+            {rows.map((r) => (
+              <tr key={r.sku_code} className="border-b border-slate-100 last:border-0">
+                <td className="py-1.5 font-mono">{r.sku_code}</td><td className="py-1.5 text-xs text-slate-600">{r.description}</td>
+                <td className="py-1.5 text-right">{r.reorder_level ?? "-"}</td><td className="py-1.5 text-right">{r.on_hand}</td><td className="py-1.5 text-right">{r.committed}</td>
+                <td className={`py-1.5 text-right ${Number(r.short_for_orders) > 0 ? "text-red-600 font-medium" : ""}`}>{r.short_for_orders}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <Pager page={page} setPage={setPage} hasMore={hasMore} />
+      </div>
+    </div>
+  );
+}
+
+function Reports({ rpc, isAdmin, isPrivileged }) {
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
   const [tab, setTab] = useState("period");
   const [from, setFrom] = useState(today.slice(0, 8) + "01");
@@ -1966,7 +2753,7 @@ function Reports({ rpc, isAdmin }) {
   return (
     <div>
       <h2 className="text-base font-semibold text-slate-900 mb-4">Reports</h2>
-      <div className="flex gap-1 mb-4 print:hidden">{tabBtn("period", "Stock movement")}{tabBtn("check", "Ledger check")}</div>
+      <div className="flex gap-1 mb-4 print:hidden">{tabBtn("period", "Stock movement")}{tabBtn("check", "Ledger check")}{tabBtn("low", "Low stock")}</div>
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
 
       {tab === "period" && (
@@ -2016,6 +2803,8 @@ function Reports({ rpc, isAdmin }) {
           </div>
         </div>
       )}
+
+      {tab === "low" && <LowStock rpc={rpc} isPrivileged={isPrivileged} />}
 
       {tab === "check" && (
         <div className={`${card} max-w-3xl`}>
@@ -2131,7 +2920,8 @@ export default function App() {
   const [session, setSession] = useState(null);
   const [role, setRole] = useState(null);
   const { rest, rpc } = useSupabase(session?.access_token);
-  const [page, setPage] = useState("overview");
+  const [page, setPage] = useState("home");
+  const [countPreset, setCountPreset] = useState("");
 
   // Fetch the logged-in user's role once we have a session.
   useEffect(() => {
@@ -2168,13 +2958,17 @@ export default function App() {
   const isAdmin = role === "admin";
 
   const nav = [
+    { id: "home", label: "Home", icon: HomeIcon },
     { id: "overview", label: "Stock overview", icon: LayoutDashboard },
     { id: "dashboard", label: "SKU lookup / add", icon: Search },
     { id: "replenishment", label: "Replenishment", icon: ClipboardList },
     { id: "inbound", label: "Inbound", icon: ArrowDownToLine },
     { id: "ledger", label: "Ledger", icon: ListTree },
     { id: "summary", label: "Summary", icon: ClipboardCheck },
+    { id: "move", label: "Move stock", icon: ArrowLeftRight },
     { id: "reports", label: "Reports", icon: BarChart3 },
+    ...(isPrivileged ? [{ id: "count", label: "Stock take", icon: ListChecks }] : []),
+    ...(isPrivileged ? [{ id: "audit", label: "Audit", icon: History }] : []),
     ...(isPrivileged ? [{ id: "bulk", label: "Bulk upload", icon: UploadCloud }] : []),
     ...(isPrivileged ? [{ id: "locations", label: "Locations", icon: MapPin }] : []),
     ...(isAdmin ? [{ id: "team", label: "Team", icon: ScanLine }] : []),
@@ -2204,13 +2998,17 @@ export default function App() {
       </div>
       <div className="flex-1 p-6 overflow-auto">
         <ErrorBoundary key={page}>
+        {page === "home" && <Home rpc={rpc} setPage={setPage} isPrivileged={isPrivileged} />}
+        {page === "move" && <MoveStock rest={rest} rpc={rpc} />}
+        {page === "count" && isPrivileged && <StockTake rest={rest} rpc={rpc} preset={countPreset} clearPreset={() => setCountPreset("")} />}
+        {page === "audit" && isPrivileged && <Audit rest={rest} rpc={rpc} goCount={(b) => { setCountPreset(b); setPage("count"); }} />}
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "inbound" && <Inbound rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "ledger" && <Ledger rest={rest} />}
         {page === "summary" && <Summary rest={rest} rpc={rpc} />}
-        {page === "reports" && <Reports rpc={rpc} isAdmin={isAdmin} />}
+        {page === "reports" && <Reports rpc={rpc} isAdmin={isAdmin} isPrivileged={isPrivileged} />}
         {page === "bulk" && isPrivileged && <BulkUpload rpc={rpc} isAdmin={isAdmin} />}
         {page === "locations" && isPrivileged && <ManageLocations rest={rest} rpc={rpc} />}
         {page === "team" && isAdmin && <TeamAdmin rest={rest} />}
