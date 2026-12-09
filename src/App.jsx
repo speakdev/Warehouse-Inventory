@@ -504,8 +504,8 @@ function findColumn(sampleRow, candidates) {
 
 function BulkReplenishRequest({ rpc, stores, onDone }) {
   const [fileName, setFileName] = useState("");
-  const [parsed, setParsed] = useState([]);
-  const [unmatchedStore, setUnmatchedStore] = useState("");
+  const [rawRows, setRawRows] = useState(null);
+  const [storeChoice, setStoreChoice] = useState(""); // "" = read store from the file's STORE column
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [progress, setProgress] = useState(null);
@@ -514,45 +514,68 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError(""); setSuccess(""); setParsed([]); setUnmatchedStore("");
+    setError(""); setSuccess(""); setRawRows(null);
     setFileName(file.name);
     try {
       const rows = await readSheetRows(file);
       if (!rows.length) { setError("That file has no rows."); return; }
-      const skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku", "barcode", "bar code", "item code", "ean", "upc"]);
-      const qtyKey = findColumn(rows[0], ["quantity", "qty", "qty_requested", "qty requested", "units"]);
-      const storeKey = findColumn(rows[0], ["store", "store_name", "store name", "destination", "shop", "branch"]);
-      if (!skuKey || !storeKey) {
-        setError("Expected columns for SKU code and store (quantity is optional — repeated SKU rows are counted automatically). Found: " + Object.keys(rows[0]).join(", "));
-        return;
-      }
-      const storeByName = new Map(stores.map((s) => [s.name.trim().toLowerCase(), s.id]));
-      // Group by sku+store and SUM quantities. If there's no quantity column,
-      // each row counts as 1 unit — so a SKU scanned 5 times becomes qty 5,
-      // exactly like your raw scan lists.
-      const tally = new Map(); // key `${sku}|${storeId}` -> qty
-      let firstUnmatched = "";
-      for (const row of rows) {
-        const sku = String(row[skuKey] ?? "").trim();
-        const storeName = String(row[storeKey] ?? "").trim();
-        if (!sku || !storeName) continue;
-        const storeId = storeByName.get(storeName.toLowerCase());
-        if (!storeId) { if (!firstUnmatched) firstUnmatched = storeName; continue; }
-        const qty = qtyKey ? parseQty(row[qtyKey]) : 1;
-        if (qty <= 0) continue;
-        const key = `${sku}|${storeId}`;
-        tally.set(key, (tally.get(key) || 0) + qty);
-      }
-      const out = [...tally.entries()].map(([key, qty_requested]) => {
-        const [sku_code, storeId] = key.split("|");
-        return { sku_code, store_id: Number(storeId), qty_requested };
-      });
-      setUnmatchedStore(firstUnmatched);
-      setParsed(out);
+      setRawRows(rows);
     } catch (err) {
       setError("Couldn't read that file: " + err.message);
     }
   };
+
+  // Work out the order lines from the file plus the chosen store. Derived, so
+  // changing the store dropdown instantly re-reads the same file.
+  const { parsed, unmatchedStore, problem, headerless } = React.useMemo(() => {
+    const none = { parsed: [], unmatchedStore: "", problem: "", headerless: false };
+    if (!rawRows) return none;
+    let rows = rawRows;
+    let skuKey = findColumn(rows[0], ["sku_code", "sku code", "sku", "barcode", "bar code", "item code", "ean", "upc"]);
+    let qtyKey = findColumn(rows[0], ["quantity", "qty", "qty_requested", "qty requested", "units"]);
+    const storeKey = findColumn(rows[0], ["store", "store_name", "store name", "destination", "shop", "branch"]);
+    let noHeader = false;
+    if (!skuKey) {
+      // No header row: the first row is really data (a barcode where a heading should be).
+      const keys = Object.keys(rows[0]);
+      if (/^\d{6,}$/.test(String(keys[0]).trim())) {
+        noHeader = true;
+        const first = {}; const rest = rows.map((r) => ({ c0: r[keys[0]], c1: keys[1] !== undefined ? r[keys[1]] : undefined }));
+        first.c0 = keys[0]; first.c1 = keys[1] !== undefined && !String(keys[1]).startsWith("__EMPTY") ? keys[1] : undefined;
+        rows = [first, ...rest];
+        skuKey = "c0";
+        // second column counts as quantity only if every filled cell in it is a plain number
+        const c1 = rows.map((r) => r.c1).filter((v) => v !== undefined && v !== "" && v !== null);
+        qtyKey = c1.length > 0 && c1.every((v) => /^\d+$/.test(String(v).trim())) ? "c1" : null;
+      }
+    }
+    if (!skuKey) return { ...none, problem: "Couldn't find a SKU / Barcode column. Found: " + Object.keys(rows[0]).join(", ") };
+    if (!storeChoice && !storeKey) return { ...none, headerless: noHeader, problem: "This file has no STORE column - choose the store above." };
+    const storeByName = new Map(stores.map((st) => [st.name.trim().toLowerCase(), st.id]));
+    const tally = new Map();
+    let firstUnmatched = "";
+    for (const row of rows) {
+      const sku = String(row[skuKey] ?? "").trim();
+      if (!sku) continue;
+      let storeId;
+      if (storeChoice) storeId = Number(storeChoice);
+      else {
+        const storeName = String(row[storeKey] ?? "").trim();
+        if (!storeName) continue;
+        storeId = storeByName.get(storeName.toLowerCase());
+        if (!storeId) { if (!firstUnmatched) firstUnmatched = storeName; continue; }
+      }
+      const qty = qtyKey ? parseQty(row[qtyKey]) : 1;
+      if (qty <= 0) continue;
+      const key = `${sku}|${storeId}`;
+      tally.set(key, (tally.get(key) || 0) + qty);
+    }
+    const out = [...tally.entries()].map(([key, qty_requested]) => {
+      const [sku_code, storeId] = key.split("|");
+      return { sku_code, store_id: Number(storeId), qty_requested };
+    });
+    return { parsed: out, unmatchedStore: firstUnmatched, problem: "", headerless: noHeader };
+  }, [rawRows, storeChoice, stores]);
 
   const runImport = async () => {
     setBusy(true); setError(""); setSuccess("");
@@ -578,7 +601,7 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
         ordersCreated += 1;
       }
       setSuccess(`Created ${ordersCreated} order(s) covering ${total} SKU lines.`);
-      setParsed([]); setFileName(""); setProgress(null);
+      setRawRows(null); setFileName(""); setProgress(null);
       onDone?.();
     } catch (err) {
       setError(err.message);
@@ -590,9 +613,16 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
   return (
     <div className={`${card} max-w-lg`}>
       <p className="text-xs text-slate-500 mb-3">
-        Upload a store's replenishment list (.xlsx or .csv) with columns for SKU code and store name. If your list has one row per unit (the same SKU repeated, e.g. from a scan), that's fine — repeats are automatically counted as quantity. A quantity column is optional. Every store in the file becomes one order — like a single invoice with multiple line items — ready to pick as one unit.
+        Upload a replenishment list (.xlsx or .csv). For a single store, pick the store below and the file only needs a Barcode / SKU column (and a Quantity column if you have one). If the same SKU is repeated, repeats are counted as quantity. For several stores in one file, leave the store as "from the file" and include a STORE column. Each store becomes one order.
       </p>
-      <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+      <Field label="Store">
+        <select className={inputCls} value={storeChoice} onChange={(e) => setStoreChoice(e.target.value)}>
+          <option value="">Read the store from the file's STORE column</option>
+          {stores.map((st) => <option key={st.id} value={st.id}>{st.name}</option>)}
+        </select>
+      </Field>
+      <Banner error={error || (rawRows ? problem : "")} success={success} onClear={() => { setError(""); setSuccess(""); }} />
+      {headerless && !problem && <div className="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded-md px-3 py-2 mb-3">No heading row found, so the first column was read as the barcode{"."} Add headings Barcode / Quantity to avoid this.</div>}
       <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="text-sm mb-4" />
       {unmatchedStore && <div className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2 mb-3">Some rows use a store name that doesn't match your store list (e.g. "{unmatchedStore}") — those rows were skipped. Store names must match exactly: {stores.map((s) => s.name).join(", ")}.</div>}
       {parsed.length > 0 && <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-sm mb-4">Found <strong>{parsed.length}</strong> valid line item(s) across <strong>{new Set(parsed.map((r) => r.store_id)).size}</strong> store order(s) in {fileName}.</div>}
@@ -1721,7 +1751,7 @@ function BulkUpload({ rpc, isAdmin }) {
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setError(""); setSuccess(""); setParsed([]); setPreview(null); setConfirmText("");
+    setError(""); setSuccess("");  setPreview(null); setConfirmText("");
     setFileName(file.name);
     try {
       const buf = await file.arrayBuffer();
@@ -1764,7 +1794,7 @@ function BulkUpload({ rpc, isAdmin }) {
       if (sum.skipped_existing) parts.push(`${sum.skipped_existing} existing row(s) left alone (different quantity)`);
       if (sum.rejected_unknown_location) parts.push(`${sum.rejected_unknown_location} row(s) skipped because their location doesn't exist`);
       setSuccess("Import finished: " + parts.join(", ") + ". Every change is in the Ledger.");
-      setParsed([]); setFileName(""); setPreview(null); setConfirmText("");
+       setFileName(""); setPreview(null); setConfirmText("");
     } catch (err) {
       setError(`${err.message} - ${done} of ${parsed.length} rows were already saved before this stopped. It is safe to upload the same file again; saved rows won't be repeated.`);
     } finally {
