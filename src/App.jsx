@@ -109,7 +109,7 @@ function LoginScreen({ onLogin }) {
       <form onSubmit={submit} className="bg-white border border-slate-200 rounded-lg p-8 w-80">
         <div className="flex items-center gap-2 mb-6">
           <Package className="w-5 h-5 text-orange-700" />
-          <h1 className="text-lg font-semibold text-slate-900">Warehouse inventory</h1>
+          <h1 className="text-lg font-semibold text-slate-900">Tallybin</h1>
         </div>
         <Banner error={error} onClear={() => setError("")} />
         <Field label="Email">
@@ -3017,7 +3017,7 @@ export default function App() {
       <div className="w-56 bg-slate-900 flex flex-col shrink-0 print:hidden">
         <div className="flex items-center gap-2 px-4 py-5 border-b border-slate-800">
           <div className="w-8 h-8 rounded-lg bg-orange-500 flex items-center justify-center"><Package className="w-5 h-5 text-white" /></div>
-          <span className="font-bold text-white tracking-wide">Warehouse</span>
+          <span className="font-bold text-white tracking-wide">Tallybin</span>
         </div>
         <nav className="flex-1 p-2 space-y-0.5 overflow-auto">
           {nav.map((n) => (
