@@ -38,7 +38,7 @@ function useSupabase(accessToken) {
 function Banner({ error, success, onClear }) {
   if (!error && !success) return null;
   return (
-    <div className={`flex items-start gap-2 rounded-md px-3 py-2 text-sm mb-4 ${error ? "bg-red-50 text-red-800 border border-red-200" : "bg-emerald-50 text-emerald-800 border border-emerald-200"}`}>
+    <div className={`flex items-start gap-2 rounded-md px-3 py-2 text-sm mb-4 ${error ? "bg-red-50 text-red-900 border-2 border-red-300" : "bg-emerald-50 text-emerald-900 border-2 border-emerald-300"}`}>
       {error ? <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" /> : <CheckCircle2 className="w-4 h-4 mt-0.5 shrink-0" />}
       <span className="flex-1">{error || success}</span>
       <button onClick={onClear} className="text-xs opacity-60 hover:opacity-100">dismiss</button>
@@ -55,10 +55,28 @@ function Field({ label, children }) {
   );
 }
 
-const inputCls = "w-full border border-slate-300 rounded-md px-3 py-2 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600";
-const btnPrimary = "bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium px-4 py-2 rounded-md disabled:opacity-50 disabled:cursor-not-allowed";
-const btnSecondary = "bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium px-4 py-2 rounded-md border border-slate-300 disabled:opacity-50";
-const card = "bg-white border border-slate-200 rounded-lg p-5";
+const inputCls = "w-full border border-slate-300 rounded-lg px-3 py-2.5 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-orange-500 focus:border-orange-500";
+const btnPrimary = "bg-orange-600 hover:bg-orange-700 text-white text-sm font-semibold px-5 py-2.5 rounded-lg shadow-sm disabled:opacity-50 disabled:cursor-not-allowed";
+const btnSecondary = "bg-white hover:bg-slate-100 text-slate-800 text-sm font-semibold px-4 py-2.5 rounded-lg border border-slate-300 disabled:opacity-50";
+const card = "bg-white border border-slate-200 rounded-xl p-5 shadow-sm";
+
+// Audible + visual scan feedback so a picker never has to read the screen to know if a scan worked.
+let audioCtx = null;
+function beep(kind) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    audioCtx = audioCtx || new AC();
+    const tones = kind === "ok" ? [[880, 0.08]] : kind === "warn" ? [[520, 0.12]] : [[220, 0.18], [180, 0.22]];
+    let t = audioCtx.currentTime;
+    for (const [f, d] of tones) {
+      const o = audioCtx.createOscillator(); const g = audioCtx.createGain();
+      o.frequency.value = f; o.type = kind === "ok" ? "sine" : "square"; g.gain.value = 0.15;
+      o.connect(g); g.connect(audioCtx.destination); o.start(t); o.stop(t + d); t += d + 0.03;
+    }
+    if (kind === "error" && navigator.vibrate) navigator.vibrate(200);
+  } catch { /* sound unavailable */ }
+}
 
 function LoginScreen({ onLogin }) {
   const [email, setEmail] = useState("");
@@ -90,7 +108,7 @@ function LoginScreen({ onLogin }) {
     <div className="min-h-[520px] flex items-center justify-center bg-slate-100">
       <form onSubmit={submit} className="bg-white border border-slate-200 rounded-lg p-8 w-80">
         <div className="flex items-center gap-2 mb-6">
-          <Package className="w-5 h-5 text-blue-700" />
+          <Package className="w-5 h-5 text-orange-700" />
           <h1 className="text-lg font-semibold text-slate-900">Warehouse inventory</h1>
         </div>
         <Banner error={error} onClear={() => setError("")} />
@@ -166,7 +184,7 @@ function ScanField({ value, onChange, onScan, placeholder, refocusKey }) {
     <input
       ref={ref}
       inputMode="text"
-      className="w-full border-2 border-blue-300 rounded-lg px-4 py-3 text-lg font-mono tracking-wide focus:outline-none focus:ring-4 focus:ring-blue-100 focus:border-blue-600"
+      className="w-full border-2 border-orange-300 bg-white rounded-xl px-4 py-4 text-xl font-mono tracking-wide focus:outline-none focus:ring-4 focus:ring-orange-100 focus:border-orange-500"
       value={value}
       placeholder={placeholder || "Scan here"}
       onChange={(e) => onChange(e.target.value)}
@@ -206,6 +224,7 @@ function ScanConfirm({ items, confirmed, setConfirmed, verb = "Confirm" }) {
     if (r.confirmed !== confirmed) setConfirmed(r.confirmed);
     setCurrentLoc(r.currentLoc);
     setMsg(r.msg);
+    if (r.msg) beep(r.msg.type);
     setScanValue("");
     setTick((t) => t + 1);
   };
@@ -218,27 +237,39 @@ function ScanConfirm({ items, confirmed, setConfirmed, verb = "Confirm" }) {
 
   const sorted = [...items].sort((a, b) => compareLocations(a.location_code, b.location_code) || a.sku_code.localeCompare(b.sku_code));
   const done = items.filter((it) => confirmed.has(it.key)).length;
-  const tone = msg?.type === "error" ? "text-red-600" : msg?.type === "warn" ? "text-amber-700" : "text-emerald-700";
+  const flash = msg?.type === "error" ? "bg-red-600 text-white" : msg?.type === "warn" ? "bg-amber-500 text-white" : "bg-emerald-600 text-white";
+  const next = sorted.find((it) => !confirmed.has(it.key));
 
   return (
-    <div className="border border-blue-200 bg-blue-50/40 rounded-lg p-3 mb-4 print:hidden">
+    <div className="border-2 border-orange-200 bg-orange-50/50 rounded-xl p-4 mb-4 print:hidden">
       <div className="flex items-center justify-between mb-2">
         <span className="text-sm font-semibold text-slate-900">Scan to confirm</span>
         <span className="text-xs text-slate-600">{done} of {items.length} confirmed</span>
       </div>
+      <div className="h-2 bg-orange-100 rounded-full mb-3 overflow-hidden"><div className="h-full bg-emerald-500 transition-all" style={{ width: `${items.length ? (done / items.length) * 100 : 0}%` }} /></div>
+      {next ? (
+        <div className="bg-slate-900 text-white rounded-xl px-4 py-3 mb-3 flex items-center justify-between">
+          <div>
+            <div className="text-[11px] uppercase tracking-wider text-slate-400">Go to bin</div>
+            <div className="text-3xl font-mono font-bold text-orange-400">{next.location_code || "?"}</div>
+            <div className="text-sm font-mono mt-1 text-slate-200">{next.sku_code}</div>
+          </div>
+          <div className="text-right"><div className="text-[11px] uppercase tracking-wider text-slate-400">Pick</div><div className="text-5xl font-bold">{next.qty}</div></div>
+        </div>
+      ) : items.length > 0 && <div className="bg-emerald-600 text-white rounded-xl px-4 py-3 mb-3 text-center text-lg font-semibold">All lines confirmed</div>}
       <ScanField value={scanValue} onChange={setScanValue} onScan={handleScan} refocusKey={tick} placeholder="Scan the bin label, then the item" />
       <div className="flex items-center gap-2 mt-2 text-xs">
         <span className="text-slate-500">Current bin:</span>
         <span className="font-mono font-medium">{currentLoc || "none yet"}</span>
       </div>
-      {msg && <div className={`text-xs mt-1 ${tone}`}>{msg.text}</div>}
+      {msg && <div className={`text-sm font-medium mt-2 rounded-lg px-3 py-2 ${flash}`}>{msg.text}</div>}
       <div className="max-h-56 overflow-auto mt-3 border-t border-blue-100">
         {sorted.map((it) => {
           const ok = confirmed.has(it.key);
           return (
             <div key={it.key} className={`flex items-center justify-between py-1 text-xs border-b border-blue-100/60 last:border-0 ${ok ? "text-slate-400" : "text-slate-800"}`}>
               <span><span className="font-mono">{it.location_code || "?"}</span> &middot; <span className="font-mono">{it.sku_code}</span> &times;{it.qty}</span>
-              <button type="button" onClick={() => toggleByHand(it.key)} className={ok ? "text-emerald-700" : "text-slate-400 hover:text-blue-700"} title={ok ? "Tap to undo" : "Confirm by hand (label won't scan)"}>
+              <button type="button" onClick={() => toggleByHand(it.key)} className={ok ? "text-emerald-700" : "text-slate-400 hover:text-orange-700"} title={ok ? "Tap to undo" : "Confirm by hand (label won't scan)"}>
                 {ok ? "✓ done" : `${verb} by hand`}
               </button>
             </div>
@@ -424,7 +455,7 @@ function Dashboard({ rest, rpc, isPrivileged }) {
                         <button onClick={() => setEditingLoc(null)} className="text-slate-400 hover:underline text-xs">Cancel</button>
                       </div>
                     ) : (
-                      <button onClick={() => { setEditingLoc(r.location_code); setEditQty(String(r.quantity)); }} className="text-slate-400 hover:text-blue-700">
+                      <button onClick={() => { setEditingLoc(r.location_code); setEditQty(String(r.quantity)); }} className="text-slate-400 hover:text-orange-700">
                         <Pencil className="w-3.5 h-3.5 inline" />
                       </button>
                     )}
@@ -567,7 +598,7 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
       {parsed.length > 0 && <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-sm mb-4">Found <strong>{parsed.length}</strong> valid line item(s) across <strong>{new Set(parsed.map((r) => r.store_id)).size}</strong> store order(s) in {fileName}.</div>}
       {progress && (
         <div className="mb-4">
-          <div className="w-full bg-slate-200 rounded-full h-2 mb-1"><div className="bg-blue-700 h-2 rounded-full transition-all" style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
+          <div className="w-full bg-slate-200 rounded-full h-2 mb-1"><div className="bg-orange-500 h-2 rounded-full transition-all" style={{ width: `${(progress.done / progress.total) * 100}%` }} /></div>
           <div className="text-xs text-slate-500">{progress.done} / {progress.total}</div>
         </div>
       )}
@@ -855,7 +886,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
   };
 
   const tabBtn = (id, label) => (
-    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>
+    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>
       {label}
     </button>
   );
@@ -875,7 +906,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
       {tab === "pick" && justDispatched.length > 0 && (
         <div className="text-sm text-slate-700 mb-3 print:hidden">
           Delivery note ready:{" "}
-          {justDispatched.map((id) => <button key={id} type="button" onClick={() => openNote(id)} className="text-blue-700 hover:underline mr-2">Order {id}</button>)}
+          {justDispatched.map((id) => <button key={id} type="button" onClick={() => openNote(id)} className="text-orange-700 hover:underline mr-2">Order {id}</button>)}
         </div>
       )}
 
@@ -920,7 +951,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
               {orders.map((o) => (
                 <div key={o.key} className="flex items-start gap-2">
                   <input type="checkbox" className="mt-3" checked={batchKeys.has(o.key)} onChange={() => toggleBatch(o.key)} title="Tick to combine with other orders" />
-                  <button onClick={() => { setBatchKeys(new Set()); selectOrder(o); }} className={`flex-1 min-w-0 text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                  <button onClick={() => { setBatchKeys(new Set()); selectOrder(o); }} className={`flex-1 min-w-0 text-left px-3 py-2 rounded-md text-sm border ${selectedOrder?.key === o.key ? "border-orange-500 bg-orange-50" : "border-slate-200 hover:bg-slate-50"}`}>
                     <div className="font-medium text-slate-900">{o.storeName || "—"} &middot; {o.lines.length} item{o.lines.length > 1 ? "s" : ""}</div>
                     <div className="text-xs text-slate-500">{o.lines.map((l) => `${l.sku_code} (${l.qty_remaining}${l.qty_picked > 0 ? ` left of ${l.qty_requested}` : ""})`).join(", ")}</div>
                   </button>
@@ -1008,7 +1039,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
             <div className="space-y-1 max-h-[32rem] overflow-auto">
               {dispatches.length === 0 && <div className="text-sm text-slate-400">Nothing dispatched yet.</div>}
               {dispatches.map((d) => (
-                <button key={d.order_id} onClick={() => openNote(d.order_id)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${note?.order_id === d.order_id ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                <button key={d.order_id} onClick={() => openNote(d.order_id)} className={`w-full text-left px-3 py-2 rounded-md text-sm border ${note?.order_id === d.order_id ? "border-orange-500 bg-orange-50" : "border-slate-200 hover:bg-slate-50"}`}>
                   <div className="font-medium text-slate-900">Order {d.order_id} &middot; {d.store_name || "-"}</div>
                   <div className="text-xs text-slate-500">{d.units_sent} unit(s) &middot; {new Date(d.last_dispatch).toLocaleDateString("en-GB", { timeZone: "Africa/Lagos" })}{d.fully_sent ? "" : " · part delivery"}</div>
                 </button>
@@ -1214,8 +1245,8 @@ function Inbound({ rest, rpc, isPrivileged }) {
           </div>
 
           <div className="flex gap-1 my-3">
-            <button onClick={() => setEntryMode("scan")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "scan" ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>Scan mode</button>
-            <button onClick={() => setEntryMode("manual")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "manual" ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>Manual entry</button>
+            <button onClick={() => setEntryMode("scan")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "scan" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>Scan mode</button>
+            <button onClick={() => setEntryMode("manual")} className={`px-3 py-1.5 text-sm rounded-md font-medium ${entryMode === "manual" ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>Manual entry</button>
           </div>
 
           {entryMode === "scan" && (
@@ -1452,7 +1483,7 @@ function Ledger({ rest }) {
             {rows.map((r) => (
               <tr key={`${r.txn_kind}-${r.id}`} className="border-b border-slate-100 last:border-0">
                 <td className="py-1.5">
-                  <span className={`text-xs px-1.5 py-0.5 rounded ${r.txn_kind === "inbound" ? "bg-emerald-50 text-emerald-700" : r.txn_kind === "adjustment" ? "bg-amber-50 text-amber-700" : "bg-blue-50 text-blue-700"}`}>{r.txn_kind === "inbound" && r.txn_type ? `in: ${r.txn_type}` : r.txn_kind}</span>
+                  <span className={`text-xs px-1.5 py-0.5 rounded ${r.txn_kind === "inbound" ? "bg-emerald-50 text-emerald-700" : r.txn_kind === "adjustment" ? "bg-amber-50 text-amber-700" : "bg-sky-50 text-sky-700"}`}>{r.txn_kind === "inbound" && r.txn_type ? `in: ${r.txn_type}` : r.txn_kind}</span>
                 </td>
                 <td className="py-1.5 font-mono">{r.sku_code}</td>
                 <td className="py-1.5 text-slate-500 text-xs">{r.txn_date}</td>
@@ -1808,7 +1839,7 @@ function BulkUpload({ rpc, isAdmin }) {
           <div className="mb-4">
             <div className="text-xs text-slate-600 mb-1">{progress.phase}</div>
             <div className="w-full bg-slate-200 rounded-full h-2 mb-1">
-              <div className="bg-blue-700 h-2 rounded-full transition-all" style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} />
+              <div className="bg-orange-500 h-2 rounded-full transition-all" style={{ width: `${progress.total ? (progress.done / progress.total) * 100 : 0}%` }} />
             </div>
             <div className="text-xs text-slate-500">{progress.done} / {progress.total}</div>
           </div>
@@ -1979,7 +2010,7 @@ function ManageLocations({ rest, rpc }) {
         {parsedCodes.length > 0 && <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 text-sm mb-3">Found <strong>{parsedCodes.length}</strong> unique location codes in {fileName}.</div>}
         {uploadProgress && (
           <div className="mb-3">
-            <div className="w-full bg-slate-200 rounded-full h-2 mb-1"><div className="bg-blue-700 h-2 rounded-full transition-all" style={{ width: `${(uploadProgress.done / uploadProgress.total) * 100}%` }} /></div>
+            <div className="w-full bg-slate-200 rounded-full h-2 mb-1"><div className="bg-orange-500 h-2 rounded-full transition-all" style={{ width: `${(uploadProgress.done / uploadProgress.total) * 100}%` }} /></div>
             <div className="text-xs text-slate-500">{uploadProgress.done} / {uploadProgress.total}</div>
           </div>
         )}
@@ -2034,7 +2065,7 @@ function ManageLocations({ rest, rpc }) {
                     <td className="py-1.5 text-right">
                       <div className="flex justify-end gap-2 items-center">
                         <input className="border border-slate-300 rounded px-2 py-1 text-xs w-28" placeholder="Move to..." value={moveTarget[key] || ""} onChange={(e) => setMoveTarget((m) => ({ ...m, [key]: e.target.value }))} />
-                        <button onClick={() => moveStock(r)} className="text-blue-700 text-xs hover:underline">Move</button>
+                        <button onClick={() => moveStock(r)} className="text-orange-700 text-xs hover:underline">Move</button>
                         <button onClick={() => reactivateLocation(r.location_code)} className="text-emerald-700 text-xs hover:underline">Reactivate bin</button>
                       </div>
                     </td>
@@ -2050,12 +2081,19 @@ function ManageLocations({ rest, rpc }) {
 }
 
 function Tile({ label, value, sub, tone = "slate", onClick }) {
-  const tones = { slate: "text-slate-900", green: "text-emerald-700", blue: "text-blue-700", amber: "text-amber-700", red: "text-red-600" };
+  const tones = {
+    slate: ["border-slate-200 bg-white", "text-slate-900", "border-l-slate-300"],
+    green: ["border-emerald-200 bg-emerald-50", "text-emerald-700", "border-l-emerald-500"],
+    blue: ["border-sky-200 bg-sky-50", "text-sky-700", "border-l-sky-500"],
+    amber: ["border-amber-200 bg-amber-50", "text-amber-700", "border-l-amber-500"],
+    red: ["border-red-200 bg-red-50", "text-red-700", "border-l-red-500"],
+  };
+  const [box, text, bar] = tones[tone];
   const Tag = onClick ? "button" : "div";
   return (
-    <Tag onClick={onClick} className={`text-left ${card} ${onClick ? "hover:border-blue-300 cursor-pointer" : ""}`}>
-      <div className="text-xs text-slate-500 mb-1">{label}</div>
-      <div className={`text-2xl font-semibold ${tones[tone]}`}>{value}</div>
+    <Tag onClick={onClick} className={`text-left rounded-xl border border-l-4 p-4 shadow-sm ${box} ${bar} ${onClick ? "hover:shadow-md cursor-pointer" : ""}`}>
+      <div className="text-xs font-medium uppercase tracking-wide text-slate-500 mb-1">{label}</div>
+      <div className={`text-4xl font-bold tabular-nums ${text}`}>{value}</div>
       {sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}
     </Tag>
   );
@@ -2114,14 +2152,14 @@ function Home({ rpc, setPage, isPrivileged }) {
           <div className={card}>
             <div className="flex items-center justify-between mb-3">
               <div className="text-sm font-semibold text-slate-900">Last 7 days</div>
-              <div className="flex gap-3 text-xs text-slate-500"><span><span className="inline-block w-2 h-2 bg-emerald-500 rounded-sm mr-1" />Received</span><span><span className="inline-block w-2 h-2 bg-blue-600 rounded-sm mr-1" />Dispatched</span></div>
+              <div className="flex gap-3 text-xs text-slate-500"><span><span className="inline-block w-2 h-2 bg-emerald-500 rounded-sm mr-1" />Received</span><span><span className="inline-block w-2 h-2 bg-sky-600 rounded-sm mr-1" />Dispatched</span></div>
             </div>
             <div className="flex items-end gap-3 h-32">
               {days.map((d) => (
                 <div key={d.day} className="flex-1 flex flex-col items-center justify-end h-full">
                   <div className="flex items-end gap-1 h-24 w-full justify-center">
                     <div className="w-3 bg-emerald-500 rounded-t" style={{ height: `${(Number(d.received) / peak) * 100}%`, minHeight: Number(d.received) > 0 ? 2 : 0 }} title={`Received ${d.received}`} />
-                    <div className="w-3 bg-blue-600 rounded-t" style={{ height: `${(Number(d.dispatched) / peak) * 100}%`, minHeight: Number(d.dispatched) > 0 ? 2 : 0 }} title={`Dispatched ${d.dispatched}`} />
+                    <div className="w-3 bg-sky-600 rounded-t" style={{ height: `${(Number(d.dispatched) / peak) * 100}%`, minHeight: Number(d.dispatched) > 0 ? 2 : 0 }} title={`Dispatched ${d.dispatched}`} />
                   </div>
                   <div className="text-[10px] text-slate-500 mt-1">{new Date(d.day + "T12:00:00").toLocaleDateString("en-GB", { weekday: "short", day: "numeric" })}</div>
                 </div>
@@ -2346,7 +2384,7 @@ function MoveStock({ rest, rpc }) {
   };
 
   const modeBtn = (id, label) => (
-    <button onClick={() => { setMode(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${mode === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+    <button onClick={() => { setMode(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${mode === id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>{label}</button>
   );
 
   return (
@@ -2365,7 +2403,7 @@ function MoveStock({ rest, rpc }) {
               {holdings.length === 0 && <div className="text-sm text-slate-400">No stock recorded for this SKU.</div>}
               <div className="flex flex-wrap gap-2">
                 {holdings.map((h) => (
-                  <button type="button" key={h.location_code} onClick={() => chooseFrom(h)} className={`px-2 py-1 rounded border text-xs font-mono ${from === h.location_code ? "border-blue-600 bg-blue-50" : "border-slate-200 hover:bg-slate-50"}`}>{h.location_code} <span className="text-slate-500">x{h.quantity}</span></button>
+                  <button type="button" key={h.location_code} onClick={() => chooseFrom(h)} className={`px-2 py-1 rounded border text-xs font-mono ${from === h.location_code ? "border-orange-500 bg-orange-50" : "border-slate-200 hover:bg-slate-50"}`}>{h.location_code} <span className="text-slate-500">x{h.quantity}</span></button>
                 ))}
               </div>
             </div>
@@ -2467,7 +2505,7 @@ function Audit({ rest, rpc, goCount }) {
   const fmt = (t) => new Date(t).toLocaleString("en-GB", { timeZone: "Africa/Lagos", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
   const kinds = ["receive", "pick", "adjustment", "move", "bin count", "short pick", "order created", "order cancelled"];
   const tabBtn = (id, label) => (
-    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+    <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>{label}</button>
   );
 
   return (
@@ -2541,7 +2579,7 @@ function Audit({ rest, rpc, goCount }) {
                   <td className="py-1.5 text-right text-red-600">{x.found_qty}</td>
                   <td className="py-1.5 text-xs">{x.resolved ? <span className="text-emerald-700">{x.resolution || "resolved"}</span> : <span className="text-amber-700">open</span>}</td>
                   <td className="py-1.5 text-right whitespace-nowrap">
-                    {!x.resolved && <><button onClick={() => goCount(x.location_code)} className="text-xs text-blue-700 hover:underline mr-3">Count this bin</button><button onClick={() => resolve(x.id)} className="text-xs text-slate-500 hover:underline">Mark resolved</button></>}
+                    {!x.resolved && <><button onClick={() => goCount(x.location_code)} className="text-xs text-orange-700 hover:underline mr-3">Count this bin</button><button onClick={() => resolve(x.id)} className="text-xs text-slate-500 hover:underline">Mark resolved</button></>}
                   </td>
                 </tr>
               ))}
@@ -2747,7 +2785,7 @@ function Reports({ rpc, isAdmin, isPrivileged }) {
   };
 
   const tabBtn = (id, label) => (
-    <button onClick={() => setTab(id)} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}</button>
+    <button onClick={() => setTab(id)} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>{label}</button>
   );
 
   return (
@@ -2908,7 +2946,7 @@ class ErrorBoundary extends React.Component {
         <div className="max-w-md mx-auto mt-16 text-center">
           <div className="text-sm font-semibold text-slate-900 mb-1">This page hit a problem</div>
           <div className="text-xs text-slate-500 mb-4">{String(this.state.error.message || this.state.error)}</div>
-          <button className="px-3 py-2 rounded-md bg-blue-600 text-white text-sm" onClick={() => this.setState({ error: null })}>Try again</button>
+          <button className="px-3 py-2 rounded-md bg-sky-600 text-white text-sm" onClick={() => this.setState({ error: null })}>Try again</button>
         </div>
       );
     }
@@ -2975,23 +3013,23 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-[600px] bg-slate-50 flex">
-      <div className="w-52 bg-white border-r border-slate-200 flex flex-col shrink-0 print:hidden">
-        <div className="flex items-center gap-2 px-4 py-4 border-b border-slate-200">
-          <Package className="w-5 h-5 text-blue-700" />
-          <span className="font-semibold text-slate-900 text-sm">Inventory</span>
+    <div className="min-h-screen bg-slate-100 flex">
+      <div className="w-56 bg-slate-900 flex flex-col shrink-0 print:hidden">
+        <div className="flex items-center gap-2 px-4 py-5 border-b border-slate-800">
+          <div className="w-8 h-8 rounded-lg bg-orange-500 flex items-center justify-center"><Package className="w-5 h-5 text-white" /></div>
+          <span className="font-bold text-white tracking-wide">Warehouse</span>
         </div>
-        <nav className="flex-1 p-2 space-y-1">
+        <nav className="flex-1 p-2 space-y-0.5 overflow-auto">
           {nav.map((n) => (
-            <button key={n.id} onClick={() => setPage(n.id)} className={`w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm font-medium ${page === n.id ? "bg-blue-50 text-blue-700" : "text-slate-600 hover:bg-slate-50"}`}>
+            <button key={n.id} onClick={() => setPage(n.id)} className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${page === n.id ? "bg-orange-500 text-white" : "text-slate-300 hover:bg-slate-800 hover:text-white"}`}>
               <n.icon className="w-4 h-4" /> {n.label}
             </button>
           ))}
         </nav>
-        <div className="p-3 border-t border-slate-200">
-          <div className="text-xs text-slate-500 truncate">{session.user?.email}</div>
-          <div className="text-xs text-slate-400 capitalize mb-2">{role || "..."}</div>
-          <button onClick={() => setSession(null)} className="w-full flex items-center gap-2 px-3 py-2 rounded-md text-sm text-slate-600 hover:bg-slate-50">
+        <div className="p-3 border-t border-slate-800">
+          <div className="text-xs text-slate-300 truncate">{session.user?.email}</div>
+          <div className="text-xs text-orange-400 capitalize mb-2">{role || "..."}</div>
+          <button onClick={() => setSession(null)} className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800">
             <LogOut className="w-4 h-4" /> Sign out
           </button>
         </div>
