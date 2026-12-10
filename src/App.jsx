@@ -848,6 +848,27 @@ function Replenishment({ rest, rpc, isPrivileged }) {
     }
   };
 
+  // Closes the lines this order cannot supply (no stock, or not enough). Whatever was
+  // already dispatched stays dispatched; the unsent rest is dropped and logged. Stock is never touched.
+  const shortLines = plan.filter((l) => l.shortage > 0);
+  const closeShort = async () => {
+    if (!selectedOrder || shortLines.length === 0) return;
+    const list = shortLines.map((l) => `${l.sku_code} (${l.shortage} not available)`).join(", ");
+    if (!window.confirm(`Close these lines short?\n\n${list}\n\nThe unsent quantity of each is dropped from the order and logged. Stock is not affected.\n\nIf part of a line is on the shelf and you want to send it, Cancel, dispatch it first with "Confirm pick", then close the rest.`)) return;
+    const reason = window.prompt("Reason (optional):", "no stock");
+    if (reason === null) return;
+    setError(""); setSuccess("");
+    try {
+      const r = await rpc("close_replenishment_lines", { p_request_ids: shortLines.map((l) => l.request_id), p_reason: reason });
+      setSuccess(`Closed ${shortLines.length} line(s) short (${r.units_not_supplied} unit(s) not supplied). Stock was not affected.`);
+      setSelectedOrder(null); setPlan([]); setConfirmedPicks(new Set()); setShortFound({});
+      loadOpenOrders();
+    } catch (err) {
+      setError(err.message.includes("does not exist") && err.message.includes("function") ? "Run schema_patch_12.sql in Supabase first." : err.message);
+      loadOpenOrders();
+    }
+  };
+
   const confirmPick = async () => {
     if (!selectedOrder || plan.length === 0) return;
     if (requireScan && !allPicksConfirmed) { setError("Scan or confirm every line before dispatching."); return; }
@@ -993,7 +1014,12 @@ function Replenishment({ rest, rpc, isPrivileged }) {
           <div className={card}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
-              {selectedOrder && isPrivileged && !selectedOrder.isBatch && <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800 print:hidden">Cancel order</button>}
+              {selectedOrder && isPrivileged && !selectedOrder.isBatch && (
+                <div className="flex gap-3 print:hidden">
+                  {shortLines.length > 0 && <button type="button" onClick={closeShort} className="text-xs text-amber-700 hover:text-amber-900 font-medium">Close unavailable lines</button>}
+                  <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800">Cancel order</button>
+                </div>
+              )}
             </div>
             {!selectedOrder && <div className="text-sm text-slate-400">Select an order to auto-generate its pick list.</div>}
             {selectedOrder && planLoading && <div className="text-sm text-slate-400">Finding pick locations...</div>}
