@@ -704,6 +704,156 @@ function DeliveryNote({ note }) {
   );
 }
 
+// Verify an order before it leaves: choose the order, scan every unit, and the screen
+// shows the whole pick list with what is complete, missing, over, or not on the order.
+function VerifyOrder({ rest, rpc, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
+  const [source, setSource] = useState(""); // "open:<key>" or "sent:<orderId>"
+  const [expected, setExpected] = useState([]); // [{sku_code, qty}]
+  const [title, setTitle] = useState("");
+  const [orderId, setOrderId] = useState(null);
+  const [scans, setScans] = useState([]); // every scanned code, in order
+  const [scanValue, setScanValue] = useState("");
+  const [tick, setTick] = useState(0);
+  const [flash, setFlash] = useState(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => { loadOrders(); loadDispatches(); }, [loadOrders, loadDispatches]);
+
+  const choose = async (value) => {
+    setSource(value); setScans([]); setFlash(null); setExpected([]); setTitle(""); setOrderId(null);
+    if (!value) return;
+    setError("");
+    try {
+      if (value.startsWith("open:")) {
+        const o = orders.find((x) => String(x.key) === value.slice(5));
+        if (!o) return;
+        setExpected(o.lines.map((l) => ({ sku_code: l.sku_code, qty: Number(l.qty_remaining) })));
+        setTitle(`${o.storeName || "Order"}${o.orderId ? ` #${o.orderId}` : ""} - to be dispatched`);
+        setOrderId(o.orderId ?? null);
+      } else {
+        const id = Number(value.slice(5));
+        const n = await rpc("delivery_note", { p_order_id: id });
+        setExpected((n.lines || []).filter((l) => Number(l.sent) > 0).map((l) => ({ sku_code: l.sku_code, qty: Number(l.sent) })));
+        setTitle(`${n.store || "Order"} #${id} - dispatched`);
+        setOrderId(id);
+      }
+      setTick((t) => t + 1);
+    } catch (err) { setError(err.message); }
+  };
+
+  const expectedBySku = new Map();
+  expected.forEach((l) => expectedBySku.set(l.sku_code, (expectedBySku.get(l.sku_code) || 0) + l.qty));
+  const scannedBySku = new Map();
+  scans.forEach((c) => scannedBySku.set(c, (scannedBySku.get(c) || 0) + 1));
+
+  const rows = [...expectedBySku.entries()].map(([sku, exp]) => {
+    const got = scannedBySku.get(sku) || 0;
+    return { sku, exp, got, diff: got - exp };
+  });
+  const extras = [...scannedBySku.entries()].filter(([sku]) => !expectedBySku.has(sku)).map(([sku, got]) => ({ sku, got }));
+  const missingUnits = rows.reduce((n, r) => n + Math.max(0, -r.diff), 0);
+  const overUnits = rows.reduce((n, r) => n + Math.max(0, r.diff), 0);
+  const extraUnits = extras.reduce((n, r) => n + r.got, 0);
+  const allGood = expected.length > 0 && missingUnits === 0 && overUnits === 0 && extraUnits === 0;
+  const totalExp = rows.reduce((n, r) => n + r.exp, 0);
+
+  const onScan = (code) => {
+    const exp = expectedBySku.get(code);
+    const got = scannedBySku.get(code) || 0;
+    let msg;
+    if (exp === undefined) msg = { type: "error", text: `${code} is NOT on this order - wrong item.` };
+    else if (got + 1 > exp) msg = { type: "warn", text: `${code}: too many - the order only needs ${exp}.` };
+    else msg = { type: "ok", text: `${code}: ${got + 1} of ${exp}.` };
+    beep(msg.type);
+    setFlash(msg);
+    setScans((prev) => [...prev, code]);
+    setScanValue(""); setTick((t) => t + 1);
+  };
+  const undoLast = () => { setScans((prev) => prev.slice(0, -1)); setFlash(null); setTick((t) => t + 1); };
+  const clearSku = (sku) => setScans((prev) => prev.filter((c) => c !== sku));
+  const reset = () => { setScans([]); setFlash(null); setTick((t) => t + 1); };
+
+  const log = async () => {
+    if (!expected.length) return;
+    if (!allGood && !window.confirm(`This order does NOT match: ${missingUnits} missing, ${overUnits + extraUnits} extra / wrong. Log it anyway as a mismatch?`)) return;
+    setSaving(true); setError(""); setSuccess("");
+    try {
+      const body = [
+        ...rows.map((r) => ({ sku_code_requested: r.sku, qty_requested: r.exp, sku_code_scanned: r.sku, qty_scanned: r.got, order_id: orderId })),
+        ...extras.map((x) => ({ sku_code_requested: null, qty_requested: 0, sku_code_scanned: x.sku, qty_scanned: x.got, order_id: orderId })),
+      ];
+      await rest("replenishment_list_items", { method: "POST", body: JSON.stringify(body) });
+      setSuccess(allGood ? "Order verified - every item matches." : "Mismatch logged for this order.");
+      setScans([]); setFlash(null);
+    } catch (err) {
+      setError(err.message.includes("order_id") ? "Run schema_patch_13.sql in Supabase first." : err.message);
+    } finally { setSaving(false); }
+  };
+
+  const flashCls = flash?.type === "error" ? "bg-red-600 text-white" : flash?.type === "warn" ? "bg-amber-500 text-white" : "bg-emerald-600 text-white";
+  const openList = orders.filter((o) => o.orderId);
+
+  return (
+    <div className="max-w-3xl">
+      <div className={`${card} mb-4`}>
+        <p className="text-xs text-slate-500 mb-3">Choose the order, then scan every unit you have gathered for it. The list below shows each SKU on the order and whether it is complete, short, over, or if a wrong item was scanned.</p>
+        <Field label="Order to verify">
+          <select className={inputCls} value={source} onChange={(e) => choose(e.target.value)}>
+            <option value="">Select an order...</option>
+            {openList.length > 0 && <optgroup label="Open orders (waiting to be dispatched)">{openList.map((o) => <option key={`o${o.key}`} value={`open:${o.key}`}>#{o.orderId} - {o.storeName} ({o.lines.length} lines)</option>)}</optgroup>}
+            {dispatches.length > 0 && <optgroup label="Already dispatched (recent)">{dispatches.map((d) => <option key={`s${d.order_id}`} value={`sent:${d.order_id}`}>#{d.order_id} - {d.store_name} ({d.units_sent} units sent)</option>)}</optgroup>}
+          </select>
+        </Field>
+      </div>
+
+      {expected.length > 0 && (
+        <div className={card}>
+          <div className="flex items-center justify-between mb-3">
+            <div className="text-sm font-semibold text-slate-900">{title}</div>
+            <div className="text-xs text-slate-500">{scans.length} scanned of {totalExp} expected</div>
+          </div>
+          <ScanField value={scanValue} onChange={setScanValue} onScan={onScan} refocusKey={tick} placeholder="Scan a unit, then press Enter" />
+          {flash && <div className={`text-sm font-medium mt-2 rounded-lg px-3 py-2 ${flashCls}`}>{flash.text}</div>}
+
+          <div className={`mt-3 rounded-lg px-3 py-2 text-sm font-medium ${allGood ? "bg-emerald-50 text-emerald-800 border border-emerald-300" : scans.length === 0 ? "bg-slate-50 text-slate-600 border border-slate-200" : "bg-amber-50 text-amber-800 border border-amber-300"}`}>
+            {allGood ? "Everything on the order has been scanned - no omissions, no wrong items." : scans.length === 0 ? "Nothing scanned yet." : `${missingUnits} unit(s) still missing${overUnits + extraUnits > 0 ? `, ${overUnits + extraUnits} too many / wrong` : ""}.`}
+          </div>
+
+          <table className="w-full text-sm mt-3">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium text-right">On order</th><th className="py-1.5 font-medium text-right">Scanned</th><th className="py-1.5 font-medium">Status</th><th /></tr></thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.sku} className={`border-b border-slate-100 ${r.diff === 0 ? "bg-emerald-50/50" : r.diff > 0 ? "bg-amber-50" : ""}`}>
+                  <td className="py-1.5 font-mono">{r.sku}</td>
+                  <td className="py-1.5 text-right">{r.exp}</td>
+                  <td className="py-1.5 text-right font-semibold">{r.got}</td>
+                  <td className="py-1.5 text-xs">{r.diff === 0 ? <span className="text-emerald-700 font-medium">Complete</span> : r.diff < 0 ? <span className="text-red-600 font-medium">{-r.diff} missing</span> : <span className="text-amber-700 font-medium">{r.diff} too many</span>}</td>
+                  <td className="py-1.5 text-right">{r.got > 0 && <button onClick={() => clearSku(r.sku)} className="text-xs text-slate-400 hover:text-red-600" title="Clear scans for this SKU">clear</button>}</td>
+                </tr>
+              ))}
+              {extras.map((x) => (
+                <tr key={x.sku} className="border-b border-slate-100 bg-red-50">
+                  <td className="py-1.5 font-mono">{x.sku}</td>
+                  <td className="py-1.5 text-right">0</td>
+                  <td className="py-1.5 text-right font-semibold">{x.got}</td>
+                  <td className="py-1.5 text-xs text-red-700 font-medium">NOT on this order</td>
+                  <td className="py-1.5 text-right"><button onClick={() => clearSku(x.sku)} className="text-xs text-slate-400 hover:text-red-600">remove</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="flex gap-2 mt-4">
+            <button onClick={log} disabled={saving || scans.length === 0} className={btnPrimary}>{saving ? "Saving..." : allGood ? "Log verified order" : "Log with mismatch"}</button>
+            <button onClick={undoLast} disabled={scans.length === 0} className={btnSecondary}>Undo last scan</button>
+            <button onClick={reset} disabled={scans.length === 0} className={btnSecondary}>Start over</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Replenishment({ rest, rpc, isPrivileged }) {
   const [tab, setTab] = useState("new");
   const [error, setError] = useState("");
@@ -726,13 +876,6 @@ function Replenishment({ rest, rpc, isPrivileged }) {
   const [justDispatched, setJustDispatched] = useState([]);
   const [dispatches, setDispatches] = useState([]);
   const [note, setNote] = useState(null);
-
-  // Verify scan — scan mode: repeated scans of the same SKU tally a count,
-  // matching how your floor staff actually work.
-  const [verifyExpected, setVerifyExpected] = useState({ sku_code_requested: "", qty_requested: "" });
-  const [verifyScanValue, setVerifyScanValue] = useState("");
-  const [verifyScanned, setVerifyScanned] = useState({ sku_code: "", qty: 0 });
-  const [verifyRefocusTick, setVerifyRefocusTick] = useState(0);
 
   useEffect(() => {
     rest("stores?select=id,name&order=name").then(setStores).catch((e) => setError(e.message));
@@ -907,35 +1050,6 @@ function Replenishment({ rest, rpc, isPrivileged }) {
 
   // Scan mode for verification: scanning the same SKU repeatedly just
   // increments the counted quantity, matching how a physical count works.
-  const handleVerifyScan = (code) => {
-    setVerifyScanned((prev) => (prev.sku_code === code ? { ...prev, qty: prev.qty + 1 } : { sku_code: code, qty: 1 }));
-    setVerifyScanValue("");
-    setVerifyRefocusTick((t) => t + 1);
-  };
-
-  const resetVerifyScan = () => { setVerifyScanned({ sku_code: "", qty: 0 }); setVerifyScanValue(""); setVerifyRefocusTick((t) => t + 1); };
-
-  const submitVerify = async () => {
-    if (!verifyExpected.sku_code_requested) { setError("Enter the SKU that was on the pick list."); return; }
-    if (!verifyScanned.sku_code) { setError("Scan at least one unit first."); return; }
-    setError(""); setSuccess("");
-    try {
-      await rest("replenishment_list_items", {
-        method: "POST",
-        body: JSON.stringify({
-          sku_code_requested: verifyExpected.sku_code_requested,
-          qty_requested: Number(verifyExpected.qty_requested || 0),
-          sku_code_scanned: verifyScanned.sku_code,
-          qty_scanned: verifyScanned.qty,
-        }),
-      });
-      const diff = verifyScanned.qty - Number(verifyExpected.qty_requested || 0);
-      setSuccess(diff === 0 ? "Match confirmed, no variance." : `Logged with a variance of ${diff}.`);
-      setVerifyExpected({ sku_code_requested: "", qty_requested: "" });
-      resetVerifyScan();
-    } catch (err) { setError(err.message); }
-  };
-
   const tabBtn = (id, label) => (
     <button onClick={() => { setTab(id); setError(""); setSuccess(""); }} className={`px-3 py-1.5 text-sm rounded-md font-medium ${tab === id ? "bg-slate-900 text-white" : "text-slate-600 hover:bg-slate-200"}`}>
       {label}
@@ -1109,26 +1223,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
         </div>
       )}
 
-      {tab === "verify" && (
-        <div className={`${card} max-w-md`}>
-          <p className="text-xs text-slate-500 mb-3">Enter what the pick list expected, then scan the actual units pulled — scanning the same SKU again just adds to the count.</p>
-          <div className="grid grid-cols-2 gap-3 mb-3">
-            <Field label="SKU on pick list"><input className={inputCls} value={verifyExpected.sku_code_requested} onChange={(e) => setVerifyExpected({ ...verifyExpected, sku_code_requested: e.target.value })} /></Field>
-            <Field label="Quantity on pick list"><input className={inputCls} type="number" value={verifyExpected.qty_requested} onChange={(e) => setVerifyExpected({ ...verifyExpected, qty_requested: e.target.value })} /></Field>
-          </div>
-          <div className="mb-3">
-            <span className="block text-xs font-medium text-slate-500 mb-1">Scan actual units</span>
-            <ScanField value={verifyScanValue} onChange={setVerifyScanValue} onScan={handleVerifyScan} refocusKey={verifyRefocusTick} placeholder="Scan a unit, then press Enter" />
-          </div>
-          {verifyScanned.sku_code && (
-            <div className="bg-slate-50 border border-slate-200 rounded-md px-3 py-2 mb-3 text-sm flex items-center justify-between">
-              <span>Scanned <span className="font-mono">{verifyScanned.sku_code}</span> &times; <strong>{verifyScanned.qty}</strong></span>
-              <button onClick={resetVerifyScan} className="text-xs text-slate-400 hover:underline">Reset</button>
-            </div>
-          )}
-          <button onClick={submitVerify} className={btnPrimary}>Log verification</button>
-        </div>
-      )}
+      {tab === "verify" && <VerifyOrder rest={rest} rpc={rpc} orders={orders} dispatches={dispatches} loadOrders={loadOpenOrders} loadDispatches={loadDispatches} setError={setError} setSuccess={setSuccess} />}
     </div>
   );
 }
