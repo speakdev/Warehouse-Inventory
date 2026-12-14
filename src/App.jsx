@@ -706,7 +706,7 @@ function DeliveryNote({ note }) {
 
 // Verify an order before it leaves: choose the order, scan every unit, and the screen
 // shows the whole pick list with what is complete, missing, over, or not on the order.
-function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
+function VerifyOrder({ rpc, isPrivileged, canManageOrders, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
   const [source, setSource] = useState(""); // "open:<key>" or "sent:<orderId>"
   const [expected, setExpected] = useState([]); // [{sku_code, qty, request_ids, allocs}] - what is being dispatched
   const [backorder, setBackorder] = useState([]); // [{sku_code, qty}] - not available now, stays open
@@ -908,7 +908,7 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
                   <td className="py-1.5 text-xs">{r.diff === 0 ? <span className="text-emerald-700 font-medium">Complete</span> : r.diff < 0 ? <span className="text-red-600 font-medium">{-r.diff} missing</span> : <span className="text-amber-700 font-medium">{r.diff} too many</span>}</td>
                   <td className="py-1.5 text-right whitespace-nowrap">
                     {r.diff < 0 && canFix && r.e.allocs.length > 0 && <button onClick={() => reportShort(r)} className="text-xs text-orange-700 hover:underline mr-3">Report short</button>}
-                    {r.diff < 0 && canFix && isPrivileged && <button onClick={() => dropLine(r)} className="text-xs text-red-600 hover:underline mr-3">Drop from order</button>}
+                    {r.diff < 0 && canFix && canManageOrders && <button onClick={() => dropLine(r)} className="text-xs text-red-600 hover:underline mr-3">Drop from order</button>}
                     {r.got > 0 && <button onClick={() => clearSku(r.sku)} className="text-xs text-slate-400 hover:text-red-600" title="Clear scans for this SKU">clear</button>}
                   </td>
                 </tr>
@@ -958,7 +958,7 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
   );
 }
 
-function Replenishment({ rest, rpc, isPrivileged }) {
+function Replenishment({ rest, rpc, isPrivileged, canManageOrders }) {
   const [tab, setTab] = useState("new");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
@@ -1232,7 +1232,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
           <div className={card}>
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-900">Pick list {selectedOrder ? `— ${selectedOrder.storeName || "order"}` : ""}</h3>
-              {selectedOrder && isPrivileged && !selectedOrder.isBatch && (
+              {selectedOrder && canManageOrders && !selectedOrder.isBatch && (
                 <div className="flex gap-3 print:hidden">
                   {shortLines.length > 0 && <button type="button" onClick={closeShort} className="text-xs text-amber-700 hover:text-amber-900 font-medium">Close unavailable lines</button>}
                   <button type="button" onClick={cancelOrder} className="text-xs text-red-600 hover:text-red-800">Cancel order</button>
@@ -1327,7 +1327,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
         </div>
       )}
 
-      {tab === "verify" && <VerifyOrder rpc={rpc} isPrivileged={isPrivileged} orders={orders} dispatches={dispatches} loadOrders={loadOpenOrders} loadDispatches={loadDispatches} setError={setError} setSuccess={setSuccess} />}
+      {tab === "verify" && <VerifyOrder rpc={rpc} isPrivileged={isPrivileged} canManageOrders={canManageOrders} orders={orders} dispatches={dispatches} loadOrders={loadOpenOrders} loadDispatches={loadDispatches} setError={setError} setSuccess={setSuccess} />}
     </div>
   );
 }
@@ -3266,7 +3266,7 @@ function TeamAdmin({ rest }) {
       <h2 className="text-base font-semibold text-slate-900 mb-4">Team & permissions</h2>
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
       <div className={card}>
-        <p className="text-xs text-slate-500 mb-3">Everyone who has ever logged in appears here automatically as "picker" — promote trusted staff to supervisor or admin as needed. Only admin/supervisor can adjust stock, delete SKUs, or bulk-import the master SKU list.</p>
+        <p className="text-xs text-slate-500 mb-3">Everyone who has ever logged in appears here automatically as "picker" — promote trusted staff to supervisor or admin as needed. An "order manager" is a picker who can also close unavailable order lines and cancel orders. Only admin/supervisor can adjust stock, delete SKUs, or bulk-import the master SKU list.</p>
         <table className="w-full text-sm">
           <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">Email</th><th className="py-1.5 font-medium text-right">Role</th></tr></thead>
           <tbody>
@@ -3276,6 +3276,7 @@ function TeamAdmin({ rest }) {
                 <td className="py-1.5 text-right">
                   <select className="border border-slate-300 rounded-md px-2 py-1 text-sm" value={r.role} onChange={(e) => changeRole(r.id, e.target.value)}>
                     <option value="picker">Picker</option>
+                    <option value="order_manager">Order manager</option>
                     <option value="supervisor">Supervisor</option>
                     <option value="admin">Admin</option>
                   </select>
@@ -3345,6 +3346,7 @@ export default function App() {
   if (!session) return <LoginScreen onLogin={setSession} />;
 
   const isPrivileged = role === "admin" || role === "supervisor";
+  const canManageOrders = isPrivileged || role === "order_manager";
   const isAdmin = role === "admin";
 
   const nav = [
@@ -3380,7 +3382,7 @@ export default function App() {
         </nav>
         <div className="p-3 border-t border-slate-800">
           <div className="text-xs text-slate-300 truncate">{session.user?.email}</div>
-          <div className="text-xs text-orange-400 capitalize mb-2">{role || "..."}</div>
+          <div className="text-xs text-orange-400 capitalize mb-2">{role ? role.replace("_", " ") : "..."}</div>
           <button onClick={() => setSession(null)} className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-slate-300 hover:bg-slate-800">
             <LogOut className="w-4 h-4" /> Sign out
           </button>
@@ -3394,7 +3396,7 @@ export default function App() {
         {page === "audit" && isPrivileged && <Audit isAdmin={isAdmin} rest={rest} rpc={rpc} goCount={(b) => { setCountPreset(b); setPage("count"); }} />}
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
-        {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
+        {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} isPrivileged={isPrivileged} canManageOrders={canManageOrders} />}
         {page === "inbound" && <Inbound rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "ledger" && <Ledger rest={rest} />}
         {page === "summary" && <Summary rest={rest} rpc={rpc} />}
