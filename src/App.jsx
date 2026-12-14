@@ -510,6 +510,7 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
   const [success, setSuccess] = useState("");
   const [progress, setProgress] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [createMissing, setCreateMissing] = useState(true);
 
   const handleFile = async (e) => {
     const file = e.target.files?.[0];
@@ -592,15 +593,17 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
       let done = 0;
       setProgress({ done: 0, total });
       let ordersCreated = 0;
+      const createdSkus = [];
       for (const [storeId, lines] of byStore.entries()) {
         // One call per store: the order and every line are saved together, or
         // not at all - a failed upload can never leave half an order behind.
-        await rpc("create_replenishment_order", { p_store_id: storeId, p_lines: lines.map((l) => ({ sku_code: l.sku_code, qty: l.qty_requested })) });
+        const res = await rpc("create_replenishment_order", { p_store_id: storeId, p_lines: lines.map((l) => ({ sku_code: l.sku_code, qty: l.qty_requested })), p_create_missing: createMissing });
+        (res?.created_skus || []).forEach((c) => createdSkus.push(c));
         done += lines.length;
         setProgress({ done, total });
         ordersCreated += 1;
       }
-      setSuccess(`Created ${ordersCreated} order(s) covering ${total} SKU lines.`);
+      setSuccess(`Created ${ordersCreated} order(s) covering ${total} SKU lines.` + (createdSkus.length > 0 ? ` ${createdSkus.length} new SKU(s) were added to the master list (they have no stock yet, so they will show as not available): ${createdSkus.slice(0, 8).join(", ")}${createdSkus.length > 8 ? ", ..." : ""}.` : ""));
       setRawRows(null); setFileName(""); setProgress(null);
       onDone?.();
     } catch (err) {
@@ -621,6 +624,10 @@ function BulkReplenishRequest({ rpc, stores, onDone }) {
           {stores.map((st) => <option key={st.id} value={st.id}>{st.name}</option>)}
         </select>
       </Field>
+      <label className="flex items-start gap-2 text-xs text-slate-600 mb-3">
+        <input type="checkbox" className="mt-0.5" checked={createMissing} onChange={(e) => setCreateMissing(e.target.checked)} />
+        <span>Add SKUs that aren't in the master list yet. They are created with no stock, so they show as "not available" until stock arrives. Untick this if you want unknown codes rejected, which catches typos.</span>
+      </label>
       <Banner error={error || (rawRows ? problem : "")} success={success} onClear={() => { setError(""); setSuccess(""); }} />
       {headerless && !problem && <div className="text-xs text-sky-700 bg-sky-50 border border-sky-200 rounded-md px-3 py-2 mb-3">No heading row found, so the first column was read as the barcode{"."} Add headings Barcode / Quantity to avoid this.</div>}
       <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} className="text-sm mb-4" />
