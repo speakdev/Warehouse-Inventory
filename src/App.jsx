@@ -1626,7 +1626,6 @@ function StockOverview({ rest }) {
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const [mismatches, setMismatches] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -2359,6 +2358,7 @@ function Home({ rest, rpc, setPage, isPrivileged }) {
   const [stats, setStats] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [mismatches, setMismatches] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
