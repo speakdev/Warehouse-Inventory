@@ -706,7 +706,7 @@ function DeliveryNote({ note }) {
 
 // Verify an order before it leaves: choose the order, scan every unit, and the screen
 // shows the whole pick list with what is complete, missing, over, or not on the order.
-function VerifyOrder({ rest, rpc, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
+function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
   const [source, setSource] = useState(""); // "open:<key>" or "sent:<orderId>"
   const [expected, setExpected] = useState([]); // [{sku_code, qty}]
   const [title, setTitle] = useState("");
@@ -773,21 +773,26 @@ function VerifyOrder({ rest, rpc, orders, dispatches, loadOrders, loadDispatches
   const clearSku = (sku) => setScans((prev) => prev.filter((c) => c !== sku));
   const reset = () => { setScans([]); setFlash(null); setTick((t) => t + 1); };
 
-  const log = async () => {
-    if (!expected.length) return;
-    if (!allGood && !window.confirm(`This order does NOT match: ${missingUnits} missing, ${overUnits + extraUnits} extra / wrong. Log it anyway as a mismatch?`)) return;
+  const stage = source.startsWith("sent:") ? "sent" : "open";
+  const send = async (overrideReason) => {
     setSaving(true); setError(""); setSuccess("");
     try {
-      const body = [
-        ...rows.map((r) => ({ sku_code_requested: r.sku, qty_requested: r.exp, sku_code_scanned: r.sku, qty_scanned: r.got, order_id: orderId })),
-        ...extras.map((x) => ({ sku_code_requested: null, qty_requested: 0, sku_code_scanned: x.sku, qty_scanned: x.got, order_id: orderId })),
-      ];
-      await rest("replenishment_list_items", { method: "POST", body: JSON.stringify(body) });
-      setSuccess(allGood ? "Order verified - every item matches." : "Mismatch logged for this order.");
+      const lines = rows.map((r) => ({ sku_code: r.sku, expected: r.exp, scanned: r.got }));
+      const ex = extras.map((x) => ({ sku_code: x.sku, scanned: x.got }));
+      const r = await rpc("log_verification", { p_order_id: orderId, p_stage: stage, p_lines: lines, p_extras: ex, p_override_reason: overrideReason || null });
+      if (r.result === "matched") setSuccess("Order verified - every item matches. It can now be dispatched.");
+      else if (r.result === "override") setSuccess("Override recorded. This order can now be dispatched.");
+      else setSuccess("Mismatch saved and flagged for a supervisor. Fix the order, then scan it again.");
       setScans([]); setFlash(null);
     } catch (err) {
-      setError(err.message.includes("order_id") ? "Run schema_patch_13.sql in Supabase first." : err.message);
+      setError(err.message.includes("does not exist") ? "Run schema_patch_14.sql in Supabase first." : err.message);
     } finally { setSaving(false); }
+  };
+  const log = () => send(null);
+  const override = () => {
+    const why = window.prompt(`Approve dispatch even though ${missingUnits} unit(s) are missing and ${overUnits + extraUnits} are extra / wrong?\n\nReason (required):`, "");
+    if (!why || !why.trim()) return;
+    send(why.trim());
   };
 
   const flashCls = flash?.type === "error" ? "bg-red-600 text-white" : flash?.type === "warn" ? "bg-amber-500 text-white" : "bg-emerald-600 text-white";
@@ -844,7 +849,10 @@ function VerifyOrder({ rest, rpc, orders, dispatches, loadOrders, loadDispatches
           </table>
 
           <div className="flex gap-2 mt-4">
-            <button onClick={log} disabled={saving || scans.length === 0} className={btnPrimary}>{saving ? "Saving..." : allGood ? "Log verified order" : "Log with mismatch"}</button>
+            {allGood
+              ? <button onClick={log} disabled={saving} className={btnPrimary}>{saving ? "Saving..." : "Log verified order"}</button>
+              : <button onClick={log} disabled={saving || scans.length === 0} className={btnSecondary}>{saving ? "Saving..." : "Save as mismatch"}</button>}
+            {!allGood && isPrivileged && scans.length > 0 && <button onClick={override} disabled={saving} className={`${btnSecondary} !border-amber-400 !text-amber-800`}>Approve anyway...</button>}
             <button onClick={undoLast} disabled={scans.length === 0} className={btnSecondary}>Undo last scan</button>
             <button onClick={reset} disabled={scans.length === 0} className={btnSecondary}>Start over</button>
           </div>
@@ -1223,7 +1231,7 @@ function Replenishment({ rest, rpc, isPrivileged }) {
         </div>
       )}
 
-      {tab === "verify" && <VerifyOrder rest={rest} rpc={rpc} orders={orders} dispatches={dispatches} loadOrders={loadOpenOrders} loadDispatches={loadDispatches} setError={setError} setSuccess={setSuccess} />}
+      {tab === "verify" && <VerifyOrder rpc={rpc} isPrivileged={isPrivileged} orders={orders} dispatches={dispatches} loadOrders={loadOpenOrders} loadDispatches={loadDispatches} setError={setError} setSuccess={setSuccess} />}
     </div>
   );
 }
@@ -1522,6 +1530,7 @@ function StockOverview({ rest }) {
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [mismatches, setMismatches] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -2250,17 +2259,20 @@ function Tile({ label, value, sub, tone = "slate", onClick }) {
   );
 }
 
-function Home({ rpc, setPage, isPrivileged }) {
+function Home({ rest, rpc, setPage, isPrivileged }) {
   const [stats, setStats] = useState(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    try { setStats(await rpc("dashboard_stats", {})); }
+    try {
+      setStats(await rpc("dashboard_stats", {}));
+      try { setMismatches(((await rest("order_verifications?select=id&result=eq.mismatch&resolved=eq.false&limit=1000")) || []).length); } catch { setMismatches(0); }
+    }
     catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_11.sql in Supabase first." : err.message); }
     finally { setLoading(false); }
-  }, [rpc]);
+  }, [rpc, rest]);
   useEffect(() => { load(); }, [load]);
 
   const n = (v) => Number(v || 0).toLocaleString();
@@ -2285,10 +2297,11 @@ function Home({ rpc, setPage, isPrivileged }) {
           </div>
 
           <div className="text-xs font-medium text-slate-500 mb-2">Needs attention</div>
-          <div className="grid grid-cols-4 gap-4 mb-6">
+          <div className="grid grid-cols-5 gap-4 mb-6">
             <Tile label="Open orders" value={n(stats.open_orders)} sub={`${n(stats.open_units)} units to pick`} tone={Number(stats.open_orders) > 0 ? "amber" : "slate"} onClick={() => setPage("replenishment")} />
             <Tile label="Low stock SKUs" value={n(stats.low_stock)} sub="below reorder level or short for orders" tone={Number(stats.low_stock) > 0 ? "red" : "slate"} onClick={() => setPage("reports")} />
             <Tile label="Short-pick reports" value={n(stats.open_short_picks)} sub="waiting for a bin count" tone={Number(stats.open_short_picks) > 0 ? "red" : "slate"} onClick={isPrivileged ? () => setPage("audit") : undefined} />
+            <Tile label="Unresolved mismatches" value={n(mismatches)} sub="orders verified with errors" tone={mismatches > 0 ? "red" : "green"} onClick={isPrivileged ? () => setPage("audit") : undefined} />
             <Tile label="Bins never counted" value={`${n(stats.bins_never_counted)}`} sub={`of ${n(stats.bins_with_stock)} bins holding stock`} tone={Number(stats.bins_never_counted) > 0 ? "amber" : "green"} onClick={isPrivileged ? () => setPage("count") : undefined} />
           </div>
 
@@ -2582,7 +2595,7 @@ function MoveStock({ rest, rpc }) {
   );
 }
 
-function Audit({ rest, rpc, goCount }) {
+function Audit({ rest, rpc, goCount, isAdmin }) {
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
   const [tab, setTab] = useState("activity");
   const [error, setError] = useState("");
@@ -2604,6 +2617,10 @@ function Audit({ rest, rpc, goCount }) {
   const [onlyOpen, setOnlyOpen] = useState(true);
   const [cancelled, setCancelled] = useState([]);
   const AUDIT_PAGE = 50;
+  const [verifs, setVerifs] = useState([]);
+  const [onlyMismatch, setOnlyMismatch] = useState(true);
+  const [gateOn, setGateOn] = useState(false);
+  const [expanded, setExpanded] = useState(null);
   const emailOf = (id) => staff.find((s) => s.id === id)?.email || (id ? "unknown user" : "-");
 
   useEffect(() => {
@@ -2640,6 +2657,27 @@ function Audit({ rest, rpc, goCount }) {
     catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_10.sql in Supabase first." : err.message); }
   }, [rest]);
 
+  const loadVerifs = useCallback(async () => {
+    try {
+      const q = onlyMismatch ? "&result=eq.mismatch&resolved=eq.false" : "";
+      setVerifs((await rest(`order_verifications?select=*&order=id.desc&limit=100${q}`)) || []);
+      const st = await rest("app_settings?select=value&key=eq.require_verification");
+      setGateOn(!!(st && st[0] && st[0].value === "on"));
+    } catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_14.sql in Supabase first." : err.message); }
+  }, [rest, onlyMismatch]);
+  useEffect(() => { if (tab === "verify") loadVerifs(); }, [tab, loadVerifs]);
+  const toggleGate = async () => {
+    const next = gateOn ? "off" : "on";
+    if (!window.confirm(next === "on" ? "Turn ON: no order can be dispatched until it has a matching verification (or a supervisor override)?" : "Turn OFF the verification requirement?")) return;
+    try { await rpc("set_setting", { p_key: "require_verification", p_value: next }); setGateOn(next === "on"); setSuccess(next === "on" ? "Dispatch now requires a verified order." : "Verification is optional again."); }
+    catch (err) { setError(err.message); }
+  };
+  const resolveVerif = async (id) => {
+    const note = window.prompt("What was done about it? (optional)", "");
+    if (note === null) return;
+    try { await rpc("resolve_verification", { p_id: id, p_note: note }); setSuccess("Marked as resolved."); loadVerifs(); }
+    catch (err) { setError(err.message); }
+  };
   useEffect(() => { if (tab === "activity") loadActivity(); }, [tab, loadActivity]);
   useEffect(() => { if (tab === "short") loadExceptions(); }, [tab, loadExceptions]);
   useEffect(() => { if (tab === "cancelled") loadCancelled(); }, [tab, loadCancelled]);
@@ -2662,7 +2700,7 @@ function Audit({ rest, rpc, goCount }) {
   return (
     <div>
       <h2 className="text-base font-semibold text-slate-900 mb-4">Audit</h2>
-      <div className="flex gap-1 mb-4">{tabBtn("activity", "Who did what")}{tabBtn("short", "Short picks")}{tabBtn("cancelled", "Cancelled orders")}</div>
+      <div className="flex gap-1 mb-4">{tabBtn("activity", "Who did what")}{tabBtn("verify", "Verifications")}{tabBtn("short", "Short picks")}{tabBtn("cancelled", "Cancelled orders")}</div>
       <Banner error={error} success={success} onClear={() => { setError(""); setSuccess(""); }} />
 
       {tab === "activity" && (
@@ -2706,6 +2744,57 @@ function Audit({ rest, rpc, goCount }) {
               </tbody>
             </table>
             <Pager page={page} setPage={setPage} hasMore={hasMore} />
+          </div>
+        </div>
+      )}
+
+      {tab === "verify" && (
+        <div>
+          <div className={`${card} mb-4 flex items-center justify-between`}>
+            <div className="text-xs text-slate-600 max-w-xl">
+              <div className="font-semibold text-slate-900 text-sm mb-1">Require verification before dispatch: <span className={gateOn ? "text-emerald-700" : "text-slate-500"}>{gateOn ? "ON" : "OFF"}</span></div>
+              When ON, an order can only be dispatched after Verify scan shows a match, or a supervisor approves an override. Orders with a mismatch are blocked.
+            </div>
+            {isAdmin && <button onClick={toggleGate} className={gateOn ? btnSecondary : btnPrimary}>{gateOn ? "Turn off" : "Turn on"}</button>}
+          </div>
+          <div className={card}>
+            <div className="flex items-center justify-between mb-3">
+              <p className="text-xs text-slate-500">Every order verification. Mismatches stay flagged until someone marks them resolved.</p>
+              <label className="flex items-center gap-2 text-xs text-slate-600 shrink-0"><input type="checkbox" checked={onlyMismatch} onChange={(e) => setOnlyMismatch(e.target.checked)} />Unresolved mismatches only</label>
+            </div>
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">When</th><th className="py-1.5 font-medium">By</th><th className="py-1.5 font-medium">Order</th><th className="py-1.5 font-medium">Result</th><th className="py-1.5 font-medium text-right">Missing</th><th className="py-1.5 font-medium text-right">Extra / wrong</th><th /></tr></thead>
+              <tbody>
+                {verifs.length === 0 && <tr><td colSpan={7} className="py-3 text-slate-400">{onlyMismatch ? "No unresolved mismatches." : "No verifications yet."}</td></tr>}
+                {verifs.map((v) => (
+                  <React.Fragment key={v.id}>
+                    <tr className="border-b border-slate-100 align-top">
+                      <td className="py-1.5 text-xs whitespace-nowrap">{fmt(v.verified_at)}</td>
+                      <td className="py-1.5 text-xs">{emailOf(v.verified_by)}</td>
+                      <td className="py-1.5">{v.order_id ?? "-"} <span className="text-xs text-slate-400">{v.stage === "sent" ? "(after dispatch)" : ""}</span></td>
+                      <td className="py-1.5 text-xs">
+                        {v.result === "matched" && <span className="text-emerald-700 font-medium">Matched</span>}
+                        {v.result === "mismatch" && (v.resolved ? <span className="text-slate-500">Mismatch - resolved{v.resolution ? `: ${v.resolution}` : ""}</span> : <span className="text-red-600 font-medium">Mismatch</span>)}
+                        {v.result === "override" && <span className="text-amber-700 font-medium">Override: {v.override_reason}</span>}
+                      </td>
+                      <td className="py-1.5 text-right">{v.missing_units}</td>
+                      <td className="py-1.5 text-right">{v.extra_units}</td>
+                      <td className="py-1.5 text-right whitespace-nowrap">
+                        <button onClick={() => setExpanded(expanded === v.id ? null : v.id)} className="text-xs text-slate-500 hover:underline mr-3">{expanded === v.id ? "Hide" : "Details"}</button>
+                        {v.result === "mismatch" && !v.resolved && <button onClick={() => resolveVerif(v.id)} className="text-xs text-orange-700 hover:underline">Mark resolved</button>}
+                      </td>
+                    </tr>
+                    {expanded === v.id && (
+                      <tr className="bg-slate-50"><td colSpan={7} className="px-3 py-2 text-xs font-mono">
+                        {(v.lines || []).filter((l) => l.expected !== l.scanned).map((l) => <div key={l.sku_code}>{l.sku_code}: ordered {l.expected}, scanned {l.scanned}</div>)}
+                        {(v.extras || []).map((x) => <div key={x.sku_code} className="text-red-700">{x.sku_code}: not on order, scanned {x.scanned}</div>)}
+                        {(v.lines || []).every((l) => l.expected === l.scanned) && (v.extras || []).length === 0 && <div className="text-emerald-700">All lines matched.</div>}
+                      </td></tr>
+                    )}
+                  </React.Fragment>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
@@ -3187,10 +3276,10 @@ export default function App() {
       </div>
       <div className="flex-1 p-6 overflow-auto">
         <ErrorBoundary key={page}>
-        {page === "home" && <Home rpc={rpc} setPage={setPage} isPrivileged={isPrivileged} />}
+        {page === "home" && <Home rest={rest} rpc={rpc} setPage={setPage} isPrivileged={isPrivileged} />}
         {page === "move" && <MoveStock rest={rest} rpc={rpc} />}
         {page === "count" && isPrivileged && <StockTake rest={rest} rpc={rpc} preset={countPreset} clearPreset={() => setCountPreset("")} />}
-        {page === "audit" && isPrivileged && <Audit rest={rest} rpc={rpc} goCount={(b) => { setCountPreset(b); setPage("count"); }} />}
+        {page === "audit" && isPrivileged && <Audit isAdmin={isAdmin} rest={rest} rpc={rpc} goCount={(b) => { setCountPreset(b); setPage("count"); }} />}
         {page === "overview" && <StockOverview rest={rest} />}
         {page === "dashboard" && <Dashboard rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
         {page === "replenishment" && <Replenishment rest={rest} rpc={rpc} isPrivileged={isPrivileged} />}
