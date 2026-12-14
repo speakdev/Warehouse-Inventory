@@ -708,32 +708,52 @@ function DeliveryNote({ note }) {
 // shows the whole pick list with what is complete, missing, over, or not on the order.
 function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDispatches, setError, setSuccess }) {
   const [source, setSource] = useState(""); // "open:<key>" or "sent:<orderId>"
-  const [expected, setExpected] = useState([]); // [{sku_code, qty}]
+  const [expected, setExpected] = useState([]); // [{sku_code, qty, request_ids, allocs}] - what is being dispatched
+  const [backorder, setBackorder] = useState([]); // [{sku_code, qty}] - not available now, stays open
   const [title, setTitle] = useState("");
   const [orderId, setOrderId] = useState(null);
-  const [scans, setScans] = useState([]); // every scanned code, in order
+  const [scans, setScans] = useState([]);
   const [scanValue, setScanValue] = useState("");
   const [tick, setTick] = useState(0);
   const [flash, setFlash] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [subPick, setSubPick] = useState({}); // extra sku -> missing sku chosen for the swap
+  const reselect = useRef(null);
 
   useEffect(() => { loadOrders(); loadDispatches(); }, [loadOrders, loadDispatches]);
 
-  const choose = async (value) => {
-    setSource(value); setScans([]); setFlash(null); setExpected([]); setTitle(""); setOrderId(null);
+  const choose = async (value, keepScans = false, ordersNow = orders) => {
+    setSource(value);
+    if (!keepScans) { setScans([]); setFlash(null); }
+    setExpected([]); setBackorder([]); setTitle(""); setOrderId(null);
     if (!value) return;
     setError("");
     try {
       if (value.startsWith("open:")) {
-        const o = orders.find((x) => String(x.key) === value.slice(5));
-        if (!o) return;
-        setExpected(o.lines.map((l) => ({ sku_code: l.sku_code, qty: Number(l.qty_remaining) })));
+        const o = ordersNow.find((x) => String(x.key) === value.slice(5));
+        if (!o) { setSource(""); return; }
+        // Verify what is being dispatched today (what the pick list allocates). Anything that
+        // cannot be supplied now stays open on the order as a balance.
+        const planned = await planPickAllocations(rpc, o.lines);
+        const bySku = new Map(); const back = new Map();
+        planned.forEach((l) => {
+          const alloc = Number(l.qty_remaining) - Number(l.shortage);
+          if (alloc > 0) {
+            const e = bySku.get(l.sku_code) || { sku_code: l.sku_code, qty: 0, request_ids: [], allocs: [] };
+            e.qty += alloc; e.request_ids.push(l.request_id);
+            l.allocations.forEach((a) => e.allocs.push({ request_id: l.request_id, location_code: a.location_code, qty: a.qty }));
+            bySku.set(l.sku_code, e);
+          }
+          if (Number(l.shortage) > 0) back.set(l.sku_code, (back.get(l.sku_code) || 0) + Number(l.shortage));
+        });
+        setExpected([...bySku.values()]);
+        setBackorder([...back.entries()].map(([sku_code, qty]) => ({ sku_code, qty })));
         setTitle(`${o.storeName || "Order"}${o.orderId ? ` #${o.orderId}` : ""} - to be dispatched`);
         setOrderId(o.orderId ?? null);
       } else {
         const id = Number(value.slice(5));
         const n = await rpc("delivery_note", { p_order_id: id });
-        setExpected((n.lines || []).filter((l) => Number(l.sent) > 0).map((l) => ({ sku_code: l.sku_code, qty: Number(l.sent) })));
+        setExpected((n.lines || []).filter((l) => Number(l.sent) > 0).map((l) => ({ sku_code: l.sku_code, qty: Number(l.sent), request_ids: [], allocs: [] })));
         setTitle(`${n.store || "Order"} #${id} - dispatched`);
         setOrderId(id);
       }
@@ -741,29 +761,37 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
     } catch (err) { setError(err.message); }
   };
 
-  const expectedBySku = new Map();
-  expected.forEach((l) => expectedBySku.set(l.sku_code, (expectedBySku.get(l.sku_code) || 0) + l.qty));
+  // After a fix (short-pick report, line dropped, substitution) the orders list is reloaded and
+  // the same order is re-planned, keeping the units already scanned.
+  useEffect(() => {
+    if (reselect.current) { const v = reselect.current; reselect.current = null; choose(v, true, orders); }
+  }, [orders]); // eslint-disable-line react-hooks/exhaustive-deps
+  const refreshAfterFix = async () => { reselect.current = source; await loadOrders(); };
+
+  const expectedBySku = new Map(expected.map((e) => [e.sku_code, e]));
   const scannedBySku = new Map();
   scans.forEach((c) => scannedBySku.set(c, (scannedBySku.get(c) || 0) + 1));
 
-  const rows = [...expectedBySku.entries()].map(([sku, exp]) => {
-    const got = scannedBySku.get(sku) || 0;
-    return { sku, exp, got, diff: got - exp };
+  const rows = expected.map((e) => {
+    const got = scannedBySku.get(e.sku_code) || 0;
+    return { sku: e.sku_code, exp: e.qty, got, diff: got - e.qty, e };
   });
-  const extras = [...scannedBySku.entries()].filter(([sku]) => !expectedBySku.has(sku)).map(([sku, got]) => ({ sku, got }));
+  const extras = [...scannedBySku.entries()].filter(([sku]) => !expectedBySku.has(sku)).map(([sku, got]) => ({ sku, got, onBackorder: backorder.some((b) => b.sku_code === sku) }));
+  const missingRows = rows.filter((r) => r.diff < 0);
   const missingUnits = rows.reduce((n, r) => n + Math.max(0, -r.diff), 0);
   const overUnits = rows.reduce((n, r) => n + Math.max(0, r.diff), 0);
   const extraUnits = extras.reduce((n, r) => n + r.got, 0);
   const allGood = expected.length > 0 && missingUnits === 0 && overUnits === 0 && extraUnits === 0;
   const totalExp = rows.reduce((n, r) => n + r.exp, 0);
+  const canFix = source.startsWith("open:");
 
   const onScan = (code) => {
-    const exp = expectedBySku.get(code);
+    const e = expectedBySku.get(code);
     const got = scannedBySku.get(code) || 0;
     let msg;
-    if (exp === undefined) msg = { type: "error", text: `${code} is NOT on this order - wrong item.` };
-    else if (got + 1 > exp) msg = { type: "warn", text: `${code}: too many - the order only needs ${exp}.` };
-    else msg = { type: "ok", text: `${code}: ${got + 1} of ${exp}.` };
+    if (!e) msg = { type: "error", text: backorder.some((b) => b.sku_code === code) ? `${code} is on the order but has no stock to send now.` : `${code} is NOT on this order - wrong item.` };
+    else if (got + 1 > e.qty) msg = { type: "warn", text: `${code}: too many - only ${e.qty} are being sent.` };
+    else msg = { type: "ok", text: `${code}: ${got + 1} of ${e.qty}.` };
     beep(msg.type);
     setFlash(msg);
     setScans((prev) => [...prev, code]);
@@ -780,7 +808,7 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
       const lines = rows.map((r) => ({ sku_code: r.sku, expected: r.exp, scanned: r.got }));
       const ex = extras.map((x) => ({ sku_code: x.sku, scanned: x.got }));
       const r = await rpc("log_verification", { p_order_id: orderId, p_stage: stage, p_lines: lines, p_extras: ex, p_override_reason: overrideReason || null });
-      if (r.result === "matched") setSuccess("Order verified - every item matches. It can now be dispatched.");
+      if (r.result === "matched") setSuccess(backorder.length > 0 ? "Verified. The items not available now stay open on the order for the balance." : "Order verified - every item matches. It can now be dispatched.");
       else if (r.result === "override") setSuccess("Override recorded. This order can now be dispatched.");
       else setSuccess("Mismatch saved and flagged for a supervisor. Fix the order, then scan it again.");
       setScans([]); setFlash(null);
@@ -795,13 +823,54 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
     send(why.trim());
   };
 
+  // --- fixes on the same screen ---
+  const reportShort = async (r) => {
+    const a = r.e.allocs[0];
+    if (!a) return;
+    const raw = window.prompt(`The list sends ${a.qty} from ${a.location_code}. How many did you actually find there?`, String(Math.min(r.got, a.qty - 1) < 0 ? 0 : Math.min(r.got, a.qty - 1)));
+    if (raw === null) return;
+    const n = Number(String(raw).trim());
+    if (!Number.isInteger(n) || n < 0 || n >= a.qty) { setError(`Enter a whole number from 0 to ${a.qty - 1}.`); return; }
+    setError(""); setSuccess("");
+    try {
+      await rpc("report_short_pick", { p_request_id: a.request_id, p_sku: r.sku, p_location: a.location_code, p_expected: a.qty, p_found: n, p_note: "reported from Verify scan" });
+      setSuccess(`Short pick reported for ${r.sku} at ${a.location_code}. A supervisor will count that bin.`);
+      await refreshAfterFix();
+    } catch (err) { setError(err.message); }
+  };
+  const dropLine = async (r) => {
+    if (!window.confirm(`Drop ${r.sku} from this order?\n\nThe unsent quantity (including any balance waiting for stock) is removed and logged. Stock is not affected.`)) return;
+    const why = window.prompt("Reason (optional):", "not available");
+    if (why === null) return;
+    setError(""); setSuccess("");
+    try {
+      await rpc("close_replenishment_lines", { p_request_ids: r.e.request_ids, p_reason: why });
+      setSuccess(`${r.sku} removed from the order.`);
+      await refreshAfterFix();
+    } catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_12.sql in Supabase first." : err.message); }
+  };
+  const substitute = async (x) => {
+    const missingSku = subPick[x.sku] || (missingRows[0] && missingRows[0].sku);
+    const target = missingRows.find((r) => r.sku === missingSku);
+    if (!target) { setError("There is no missing item for this to replace."); return; }
+    const qty = Math.min(x.got, -target.diff);
+    const why = window.prompt(`Substitute ${qty} x ${x.sku} for ${target.sku}?\n\nThe store will receive ${x.sku} instead, and the swap is logged. Reason:`, "store agreed");
+    if (why === null) return;
+    setError(""); setSuccess("");
+    try {
+      await rpc("substitute_line", { p_order_id: orderId, p_missing_sku: target.sku, p_sub_sku: x.sku, p_qty: qty, p_reason: why });
+      setSuccess(`${x.sku} now replaces ${target.sku} on order #${orderId}.`);
+      await refreshAfterFix();
+    } catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_15.sql in Supabase first." : err.message); }
+  };
+
   const flashCls = flash?.type === "error" ? "bg-red-600 text-white" : flash?.type === "warn" ? "bg-amber-500 text-white" : "bg-emerald-600 text-white";
   const openList = orders.filter((o) => o.orderId);
 
   return (
-    <div className="max-w-3xl">
+    <div className="max-w-4xl">
       <div className={`${card} mb-4`}>
-        <p className="text-xs text-slate-500 mb-3">Choose the order, then scan every unit you have gathered for it. The list below shows each SKU on the order and whether it is complete, short, over, or if a wrong item was scanned.</p>
+        <p className="text-xs text-slate-500 mb-3">Choose the order, then scan every unit you have gathered for it. The list shows what is being sent now. Anything with no stock stays open on the order as a balance, so it doesn't need an override.</p>
         <Field label="Order to verify">
           <select className={inputCls} value={source} onChange={(e) => choose(e.target.value)}>
             <option value="">Select an order...</option>
@@ -811,21 +880,25 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
         </Field>
       </div>
 
+      {source && expected.length === 0 && backorder.length > 0 && (
+        <div className="text-sm text-amber-800 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2 mb-4">Nothing on this order can be sent right now - none of its items have stock available.</div>
+      )}
+
       {expected.length > 0 && (
         <div className={card}>
           <div className="flex items-center justify-between mb-3">
             <div className="text-sm font-semibold text-slate-900">{title}</div>
-            <div className="text-xs text-slate-500">{scans.length} scanned of {totalExp} expected</div>
+            <div className="text-xs text-slate-500">{scans.length} scanned of {totalExp} being sent</div>
           </div>
           <ScanField value={scanValue} onChange={setScanValue} onScan={onScan} refocusKey={tick} placeholder="Scan a unit, then press Enter" />
           {flash && <div className={`text-sm font-medium mt-2 rounded-lg px-3 py-2 ${flashCls}`}>{flash.text}</div>}
 
           <div className={`mt-3 rounded-lg px-3 py-2 text-sm font-medium ${allGood ? "bg-emerald-50 text-emerald-800 border border-emerald-300" : scans.length === 0 ? "bg-slate-50 text-slate-600 border border-slate-200" : "bg-amber-50 text-amber-800 border border-amber-300"}`}>
-            {allGood ? "Everything on the order has been scanned - no omissions, no wrong items." : scans.length === 0 ? "Nothing scanned yet." : `${missingUnits} unit(s) still missing${overUnits + extraUnits > 0 ? `, ${overUnits + extraUnits} too many / wrong` : ""}.`}
+            {allGood ? "Everything being sent has been scanned - no omissions, no wrong items." : scans.length === 0 ? "Nothing scanned yet." : `${missingUnits} unit(s) still missing${overUnits + extraUnits > 0 ? `, ${overUnits + extraUnits} too many / wrong` : ""}.`}
           </div>
 
           <table className="w-full text-sm mt-3">
-            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium text-right">On order</th><th className="py-1.5 font-medium text-right">Scanned</th><th className="py-1.5 font-medium">Status</th><th /></tr></thead>
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">SKU</th><th className="py-1.5 font-medium text-right">Sending</th><th className="py-1.5 font-medium text-right">Scanned</th><th className="py-1.5 font-medium">Status</th><th /></tr></thead>
             <tbody>
               {rows.map((r) => (
                 <tr key={r.sku} className={`border-b border-slate-100 ${r.diff === 0 ? "bg-emerald-50/50" : r.diff > 0 ? "bg-amber-50" : ""}`}>
@@ -833,7 +906,11 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
                   <td className="py-1.5 text-right">{r.exp}</td>
                   <td className="py-1.5 text-right font-semibold">{r.got}</td>
                   <td className="py-1.5 text-xs">{r.diff === 0 ? <span className="text-emerald-700 font-medium">Complete</span> : r.diff < 0 ? <span className="text-red-600 font-medium">{-r.diff} missing</span> : <span className="text-amber-700 font-medium">{r.diff} too many</span>}</td>
-                  <td className="py-1.5 text-right">{r.got > 0 && <button onClick={() => clearSku(r.sku)} className="text-xs text-slate-400 hover:text-red-600" title="Clear scans for this SKU">clear</button>}</td>
+                  <td className="py-1.5 text-right whitespace-nowrap">
+                    {r.diff < 0 && canFix && r.e.allocs.length > 0 && <button onClick={() => reportShort(r)} className="text-xs text-orange-700 hover:underline mr-3">Report short</button>}
+                    {r.diff < 0 && canFix && isPrivileged && <button onClick={() => dropLine(r)} className="text-xs text-red-600 hover:underline mr-3">Drop from order</button>}
+                    {r.got > 0 && <button onClick={() => clearSku(r.sku)} className="text-xs text-slate-400 hover:text-red-600" title="Clear scans for this SKU">clear</button>}
+                  </td>
                 </tr>
               ))}
               {extras.map((x) => (
@@ -841,14 +918,33 @@ function VerifyOrder({ rpc, isPrivileged, orders, dispatches, loadOrders, loadDi
                   <td className="py-1.5 font-mono">{x.sku}</td>
                   <td className="py-1.5 text-right">0</td>
                   <td className="py-1.5 text-right font-semibold">{x.got}</td>
-                  <td className="py-1.5 text-xs text-red-700 font-medium">NOT on this order</td>
-                  <td className="py-1.5 text-right"><button onClick={() => clearSku(x.sku)} className="text-xs text-slate-400 hover:text-red-600">remove</button></td>
+                  <td className="py-1.5 text-xs text-red-700 font-medium">{x.onBackorder ? "On order, no stock to send" : "NOT on this order"}</td>
+                  <td className="py-1.5 text-right whitespace-nowrap">
+                    {canFix && !x.onBackorder && (isPrivileged
+                      ? (missingRows.length > 0
+                          ? <span className="inline-flex items-center gap-1">
+                              <select className="border border-slate-300 rounded px-1 py-0.5 text-xs bg-white" value={subPick[x.sku] || missingRows[0].sku} onChange={(e) => setSubPick((p) => ({ ...p, [x.sku]: e.target.value }))}>
+                                {missingRows.map((r) => <option key={r.sku} value={r.sku}>replaces {r.sku}</option>)}
+                              </select>
+                              <button onClick={() => substitute(x)} className="text-xs text-orange-700 font-medium hover:underline mr-2">Substitute</button>
+                            </span>
+                          : null)
+                      : <span className="text-xs text-slate-400 mr-2">ask a supervisor to approve a substitute</span>)}
+                    <button onClick={() => clearSku(x.sku)} className="text-xs text-slate-400 hover:text-red-600">remove</button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
 
-          <div className="flex gap-2 mt-4">
+          {backorder.length > 0 && (
+            <div className="mt-3 text-xs bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-600">
+              <div className="font-medium text-slate-700 mb-1">Not available now - stays open on the order as a balance</div>
+              <div className="font-mono">{backorder.map((b) => `${b.sku_code} x${b.qty}`).join(", ")}</div>
+            </div>
+          )}
+
+          <div className="flex gap-2 mt-4 flex-wrap">
             {allGood
               ? <button onClick={log} disabled={saving} className={btnPrimary}>{saving ? "Saving..." : "Log verified order"}</button>
               : <button onClick={log} disabled={saving || scans.length === 0} className={btnSecondary}>{saving ? "Saving..." : "Save as mismatch"}</button>}
@@ -2621,6 +2717,7 @@ function Audit({ rest, rpc, goCount, isAdmin }) {
   const [onlyMismatch, setOnlyMismatch] = useState(true);
   const [gateOn, setGateOn] = useState(false);
   const [expanded, setExpanded] = useState(null);
+  const [subs, setSubs] = useState([]);
   const emailOf = (id) => staff.find((s) => s.id === id)?.email || (id ? "unknown user" : "-");
 
   useEffect(() => {
@@ -2661,6 +2758,7 @@ function Audit({ rest, rpc, goCount, isAdmin }) {
     try {
       const q = onlyMismatch ? "&result=eq.mismatch&resolved=eq.false" : "";
       setVerifs((await rest(`order_verifications?select=*&order=id.desc&limit=100${q}`)) || []);
+      try { setSubs((await rest("order_substitutions?select=*&order=id.desc&limit=50")) || []); } catch { setSubs([]); }
       const st = await rest("app_settings?select=value&key=eq.require_verification");
       setGateOn(!!(st && st[0] && st[0].value === "on"));
     } catch (err) { setError(err.message.includes("does not exist") ? "Run schema_patch_14.sql in Supabase first." : err.message); }
@@ -2796,6 +2894,20 @@ function Audit({ rest, rpc, goCount, isAdmin }) {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {tab === "verify" && subs.length > 0 && (
+        <div className={`${card} mt-4`}>
+          <div className="text-sm font-semibold text-slate-900 mb-2">Approved substitutions</div>
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-slate-500 border-b border-slate-200"><th className="py-1.5 font-medium">When</th><th className="py-1.5 font-medium">Approved by</th><th className="py-1.5 font-medium">Order</th><th className="py-1.5 font-medium">Swap</th><th className="py-1.5 font-medium text-right">Qty</th><th className="py-1.5 font-medium">Reason</th></tr></thead>
+            <tbody>{subs.map((x) => (
+              <tr key={x.id} className="border-b border-slate-100 last:border-0">
+                <td className="py-1.5 text-xs whitespace-nowrap">{fmt(x.created_at)}</td><td className="py-1.5 text-xs">{emailOf(x.approved_by)}</td><td className="py-1.5">{x.order_id}</td>
+                <td className="py-1.5 font-mono text-xs">{x.missing_sku} &rarr; {x.sub_sku}</td><td className="py-1.5 text-right">{x.qty}</td><td className="py-1.5 text-xs text-slate-600">{x.reason || ""}</td>
+              </tr>))}</tbody>
+          </table>
         </div>
       )}
 
