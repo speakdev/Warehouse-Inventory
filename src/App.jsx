@@ -1653,9 +1653,49 @@ function StockOverview({ rest }) {
   useEffect(() => { load(); }, [load]);
   useEffect(() => { setPage(0); }, [search]);
 
+  // Download everything (or everything matching the search box) as an Excel file: one sheet laid out
+  // exactly like this screen, and a second sheet with one row per SKU per bin for filtering and pivots.
+  const [exporting, setExporting] = useState(false);
+  const [exportCount, setExportCount] = useState(0);
+  const downloadExcel = async () => {
+    setExporting(true); setExportCount(0); setError("");
+    try {
+      const filter = search ? `&sku_code=ilike.*${encodeURIComponent(search)}*` : "";
+      const all = [];
+      for (let offset = 0; offset < 1000000; offset += 1000) {
+        const chunkRows = (await rest(`sku_totals?select=sku_code,total_qty,location_breakdown&order=sku_code${filter}&limit=1000&offset=${offset}`)) || [];
+        all.push(...chunkRows);
+        setExportCount(all.length);
+        if (chunkRows.length < 1000) break;
+      }
+      const main = [["SKU code", "Total qty", "Locations (code:qty)"], ...all.map((r) => [String(r.sku_code), Number(r.total_qty), r.location_breakdown || ""])];
+      const detail = [["SKU code", "Location", "Qty"]];
+      for (const r of all) {
+        for (const part of String(r.location_breakdown || "").split(", ")) {
+          const i = part.lastIndexOf(":");
+          if (i > 0) detail.push([String(r.sku_code), part.slice(0, i), Number(part.slice(i + 1))]);
+        }
+      }
+      const wb = XLSX.utils.book_new();
+      const ws1 = XLSX.utils.aoa_to_sheet(main); ws1["!cols"] = [{ wch: 18 }, { wch: 11 }, { wch: 70 }];
+      const ws2 = XLSX.utils.aoa_to_sheet(detail); ws2["!cols"] = [{ wch: 18 }, { wch: 18 }, { wch: 8 }];
+      XLSX.utils.book_append_sheet(wb, ws1, "Stock on hand");
+      XLSX.utils.book_append_sheet(wb, ws2, "By location");
+      const day = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
+      XLSX.writeFile(wb, `tallybin-stock-on-hand-${day}${search ? "-filtered" : ""}.xlsx`);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div>
-      <h2 className="text-base font-semibold text-slate-900 mb-4">Stock on hand</h2>
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-base font-semibold text-slate-900">Stock on hand</h2>
+        <button onClick={downloadExcel} disabled={exporting} className={btnPrimary}>{exporting ? `Preparing... ${exportCount.toLocaleString()} SKUs` : search ? "Download these results (Excel)" : "Download all (Excel)"}</button>
+      </div>
       <Banner error={error} onClear={() => setError("")} />
       <div className={`${card} mb-4`}>
         <Field label="Search SKU code">
